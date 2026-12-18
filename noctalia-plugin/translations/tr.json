@@ -25,5 +25,12 @@
   },
   "error": {
     "failed": "valw başarısız oldu"
+  },
+  "gamebar": {
+    "tooltip": "Oyun çubuğu",
+    "offline": "valw gamebar çalışmıyor"
+  },
+  "replay": {
+    "label": "Tekrar"
   }
 }

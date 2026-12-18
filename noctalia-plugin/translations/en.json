@@ -25,5 +25,12 @@
   },
   "error": {
     "failed": "valw failed"
+  },
+  "gamebar": {
+    "tooltip": "Game bar",
+    "offline": "valw gamebar is not running"
+  },
+  "replay": {
+    "label": "Replay"
   }
 }

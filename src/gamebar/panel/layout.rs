@@ -390,6 +390,10 @@ pub(crate) mod tests {
             last_clip: None,
             error: None,
             output: Some("HDMI-A-1".into()),
+            accents: crate::gamebar::proto::AccentsJson {
+                rec: "#cf7670".into(),
+                replay: "#8ca38a".into(),
+            },
         }
     }
 

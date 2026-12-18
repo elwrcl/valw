@@ -10,7 +10,7 @@ plugin_api = 3
 author = "elars"
 license = "MIT"
 dependencies = ["valw"]
-tags = ["screenshot", "capture"]
+tags = ["screenshot", "capture", "recording"]
 icon = "camera"
 description = "macOS-style screenshots with valw: a bar button, a toolbar panel and a control-center tile."
 
@@ -32,3 +32,14 @@ open_near_click = true
 [[shortcut]]
 id = "tile"
 entry = "shortcut.luau"
+
+# The gamebar daemon's state as a glyph. Click: the panel. Right click:
+# save the replay.
+[[widget]]
+id = "gamebar"
+entry = "gamebar.luau"
+
+# Click: the replay buffer on or off.
+[[shortcut]]
+id = "replay"
+entry = "replay_tile.luau"

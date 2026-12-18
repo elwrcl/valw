@@ -5,7 +5,7 @@ set -eu
 dir=$(dirname "$0")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for pair in panel:panel_test bar:bar_test shortcut:shortcut_test; do
+for pair in panel:panel_test bar:bar_test shortcut:shortcut_test gamebar:gamebar_test replay_tile:replay_tile_test; do
   entry=${pair%%:*}
   test=${pair##*:}
   cat "$dir/stubs.luau" "$dir/../$entry.luau" "$dir/$test.luau" > "$tmp/$test.luau"

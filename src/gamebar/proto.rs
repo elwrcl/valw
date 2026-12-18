@@ -59,6 +59,34 @@ pub struct StatusJson {
     pub error: Option<String>,
     /// The output being captured.
     pub output: Option<String>,
+    /// The theme's state colours as `#rrggbb`, for the Noctalia bridge.
+    pub accents: AccentsJson,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccentsJson {
+    pub rec: String,
+    pub replay: String,
+}
+
+fn hex(c: [f32; 3]) -> String {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", b(c[0]), b(c[1]), b(c[2]))
+}
+
+/// Read once per process (the daemon's start); a theme change shows after
+/// a daemon restart.
+fn accents_json() -> AccentsJson {
+    static ACCENTS: std::sync::OnceLock<AccentsJson> = std::sync::OnceLock::new();
+    ACCENTS
+        .get_or_init(|| {
+            let a = crate::theme::accents();
+            AccentsJson {
+                rec: hex(a.rec),
+                replay: hex(a.replay),
+            }
+        })
+        .clone()
 }
 
 impl StatusJson {
@@ -76,6 +104,7 @@ impl StatusJson {
             last_clip: status.last_clip.clone(),
             error: status.error.clone(),
             output: status.output.clone(),
+            accents: accents_json(),
         }
     }
 }
@@ -179,6 +208,7 @@ mod tests {
             "last_clip",
             "error",
             "output",
+            "accents",
         ];
         want.sort();
         assert_eq!(keys, want);
@@ -188,6 +218,14 @@ mod tests {
         assert_eq!(value["replay_seconds"], 30);
         assert_eq!(value["last_clip"], "/c/x.mp4");
         assert!(value["error"].is_null());
+        for key in ["rec", "replay"] {
+            let c = value["accents"][key].as_str().unwrap();
+            assert!(
+                c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|d| d.is_ascii_hexdigit()),
+                "{key}: {c}"
+            );
+        }
+        assert_eq!(hex([0.812, 0.463, 0.439]), "#cf7670");
 
         let idle = Status {
             recording: None,

@@ -10,7 +10,13 @@ fake = {
   -- runStream lines by command prefix; default: a clean exit
   streams = {},
   decoded = nil,
+  -- json.decode answers by exact text (see statusLine), else `decoded`
+  json = {},
 }
+-- runStream callbacks by command, so a test can feed lines later (emit)
+handlers = {}
+-- what the bar widget and the tile last showed
+shown = { glyph = nil, glyphColor = nil, color = nil, tooltip = nil, label = nil, active = nil, icon = nil }
 rendered = nil
 
 local function node(kind)
@@ -48,12 +54,17 @@ noctalia = {
     for prefix, l in pairs(fake.streams) do
       if string.sub(command, 1, #prefix) == prefix then lines = l end
     end
+    handlers[command] = onLine
     for _, line in ipairs(lines) do onLine(line) end
     return true
   end,
   notifyError = function(title, body) table.insert(calls.notify, { title, body }) end,
   togglePanel = function(id) table.insert(calls.toggled, id) end,
-  json = { decode = function(_text) return fake.decoded end },
+  json = { decode = function(text)
+    local hit = fake.json[text]
+    if hit ~= nil then return hit end
+    return fake.decoded
+  end },
 }
 
 panel = {
@@ -66,12 +77,16 @@ panel = {
 
 barWidget = {
   render = function(tree) rendered = tree end,
-  setTooltip = function(_text) end,
+  setTooltip = function(text) shown.tooltip = text end,
+  setGlyph = function(name) shown.glyph = name end,
+  setGlyphColor = function(color) shown.glyphColor = color end,
+  setColor = function(color) shown.color = color end,
 }
 
 shortcut = {
-  setLabel = function(_text) end,
-  setIcon = function(_a, _b) end,
+  setLabel = function(text) shown.label = text end,
+  setIcon = function(a, _b) shown.icon = a end,
+  setActive = function(on) shown.active = on end,
 }
 
 -- Every node of `tree` that `match` accepts, depth first.
@@ -87,6 +102,27 @@ function button(text)
   local found = findAll(rendered, function(n) return n.kind == "button" and n.props.text == text end)
   assert(#found == 1, "one button " .. text .. ", found " .. #found)
   return found[1]
+end
+
+-- Feeds one line to the stream started with `command` (a prefix).
+function emit(prefix, line)
+  for command, onLine in pairs(handlers) do
+    if string.sub(command, 1, #prefix) == prefix then onLine(line) end
+  end
+end
+
+-- A StatusJson line: registers what json.decode returns for it.
+local statusCount = 0
+function statusLine(fields)
+  statusCount += 1
+  local status = {
+    replay = false, recording = false, error = nil,
+    accents = { rec = "#cf7670", replay = "#8ca38a" },
+  }
+  for k, v in pairs(fields) do status[k] = v end
+  local text = "{status " .. statusCount .. "}"
+  fake.json[text] = status
+  return text
 end
 
 function reset()
