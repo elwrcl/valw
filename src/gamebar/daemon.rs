@@ -1031,6 +1031,24 @@ mod tests {
     }
 
     #[test]
+    fn watch_sees_a_command_error_expire() {
+        let rig = start(tempfile::tempdir().unwrap());
+        let socket = rig.socket();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || watch_at(&socket, |s| tx.send(s).is_ok()));
+        assert_eq!(
+            lines.recv_timeout(Duration::from_secs(2)).unwrap().error,
+            None
+        );
+        assert!(!rig.ask(Request::Save { seconds: None }).ok);
+        let line = lines.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(line.error.as_deref(), Some("replay is off"));
+        let line = lines.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(line.error, None, "pushed when it expires");
+        rig.stop().unwrap();
+    }
+
+    #[test]
     fn watch_ticks_while_recording() {
         let rig = start(tempfile::tempdir().unwrap());
         let socket = rig.socket();

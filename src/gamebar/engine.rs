@@ -80,6 +80,10 @@ pub enum Event {
 
 const LOCKED: &str = "stop the recording first";
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a command's error (a refused save, say) stays in the status.
+pub const NOTICE_TTL: Duration = Duration::from_secs(5);
+/// A retried replay child that stays up this long earns a new retry.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -109,9 +113,16 @@ pub struct Core {
     /// Game names of the saves waiting for a reply, oldest first.
     saves: VecDeque<String>,
     retry_pending: bool,
-    /// The replay child already died once this session.
+    /// The replay child died and was retried; reset once the retry has
+    /// stayed up for `STABLE_AFTER`.
     crashed: bool,
-    error: Option<String>,
+    /// When the replay child's socket answered.
+    up_since: Option<Instant>,
+    /// Sticky: gsr is down, the retry gave up, a clip could not be moved.
+    fault: Option<String>,
+    /// A command's error and when it happened; gone after `NOTICE_TTL` or
+    /// on the next command that succeeds.
+    notice: Option<(String, Instant)>,
     last_clip: Option<PathBuf>,
     output: Option<String>,
 }
@@ -125,7 +136,9 @@ impl Core {
             saves: VecDeque::new(),
             retry_pending: false,
             crashed: false,
-            error: None,
+            up_since: None,
+            fault: None,
+            notice: None,
             last_clip: None,
             output: None,
         }
@@ -152,22 +165,50 @@ impl Core {
         now: Instant,
         game: impl FnOnce() -> String,
     ) -> Result<Vec<Effect>, String> {
-        match cmd {
+        let result = match cmd {
             Cmd::Replay(on) => self.set_replay(on),
             Cmd::Record => self.record(now, game),
-            Cmd::Save(secs) => self.save(secs, game),
+            Cmd::Save(secs) => self.save(secs, game, now),
             Cmd::Settings(s) => self.set_settings(s),
-            Cmd::Cards(cards) => self.set_cards(cards),
+            // Not a user command: the panel saving where its cards are.
+            Cmd::Cards(cards) => return self.set_cards(cards),
+        };
+        if result.is_ok() {
+            self.notice = None;
         }
+        result
+    }
+
+    /// Drops a command error older than `NOTICE_TTL`; true if one went.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let old = self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= NOTICE_TTL);
+        if old {
+            self.notice = None;
+        }
+        old
+    }
+
+    fn note(&mut self, msg: impl Into<String>, now: Instant) {
+        self.notice = Some((msg.into(), now));
     }
 
     pub fn event(&mut self, ev: Event) -> Vec<Effect> {
+        self.event_at(ev, Instant::now())
+    }
+
+    pub fn event_at(&mut self, ev: Event, now: Instant) -> Vec<Effect> {
         match ev {
             Event::ChildUp { output, file } => {
                 if let Some(child) = &mut self.child {
                     child.up = true;
                     self.output = Some(output);
-                    self.error = None;
+                    self.fault = None;
+                    if child.kind == ChildKind::Replay {
+                        self.up_since = Some(now);
+                    }
                     if let Some(rec) = &mut self.rec
                         && child.kind == ChildKind::Plain
                         && rec.phase == Phase::Starting
@@ -180,17 +221,18 @@ impl Core {
             }
             Event::ChildExited { code } => {
                 let code = code.map_or("killed by a signal".to_string(), |c| c.to_string());
-                self.lost(format!("gpu-screen-recorder stopped (exit {code})"))
+                self.lost(format!("gpu-screen-recorder stopped (exit {code})"), now)
             }
-            Event::ChildFailed { error } => self.lost(error),
-            Event::Replied { name, result } => self.replied(name, result),
+            Event::ChildFailed { error } => self.lost(error, now),
+            Event::Replied { name, result } => self.replied(name, result, now),
             Event::Moved(Ok(path)) => {
                 self.last_clip = Some(path);
-                self.error = None;
+                self.fault = None;
+                self.notice = None;
                 Vec::new()
             }
             Event::Moved(Err(path)) => {
-                self.error = Some(format!(
+                self.fault = Some(format!(
                     "could not move the clip; it is at {}",
                     path.display()
                 ));
@@ -228,7 +270,12 @@ impl Core {
                 .as_ref()
                 .filter(|r| r.phase != Phase::Starting)
                 .map(|r| r.since),
-            error: self.error.clone(),
+            // The newest first: a command's error, then a lasting fault.
+            error: self
+                .notice
+                .as_ref()
+                .map(|(msg, _)| msg.clone())
+                .or_else(|| self.fault.clone()),
             last_clip: self.last_clip.clone(),
             output: self.output.clone(),
             settings: self.state.clone(),
@@ -278,11 +325,12 @@ impl Core {
 
     fn stop_replay(&mut self) -> Vec<Effect> {
         self.retry_pending = false;
-        self.error = None;
+        self.fault = None;
         if self.kind() != Some(ChildKind::Replay) {
             return Vec::new();
         }
         self.child = None;
+        self.up_since = None;
         self.output = None;
         self.saves.clear();
         vec![Effect::StopChild]
@@ -351,6 +399,7 @@ impl Core {
                 kind: ChildKind::Replay,
                 up: false,
             });
+            self.up_since = None;
             self.output = None;
             self.saves.clear();
             fx.extend([Effect::StopChild, Effect::StartChild(ChildKind::Replay)]);
@@ -419,6 +468,7 @@ impl Core {
         &mut self,
         secs: Option<u32>,
         game: impl FnOnce() -> String,
+        now: Instant,
     ) -> Result<Vec<Effect>, String> {
         let refused = match self.child {
             Some(Child {
@@ -432,7 +482,7 @@ impl Core {
             _ => Some("replay is off"),
         };
         if let Some(msg) = refused {
-            self.error = Some(msg.into());
+            self.note(msg, now);
             return Err(msg.into());
         }
         let seconds = secs.unwrap_or(self.state.replay_seconds);
@@ -447,11 +497,18 @@ impl Core {
     }
 
     /// The child is gone: expected after a plain `stop`, a crash otherwise.
-    fn lost(&mut self, error: String) -> Vec<Effect> {
+    fn lost(&mut self, error: String, now: Instant) -> Vec<Effect> {
         let Some(child) = self.child.take() else {
             return Vec::new();
         };
         self.output = None;
+        // A retry that held for a while has proven itself: the next crash
+        // gets a retry of its own.
+        if let Some(up) = self.up_since.take()
+            && now.saturating_duration_since(up) >= STABLE_AFTER
+        {
+            self.crashed = false;
+        }
         // A plain child exits after `stop`, before or after its reply.
         let stopped = self.rec.as_ref().is_none_or(|r| r.phase == Phase::Stopping);
         if child.kind == ChildKind::Plain && stopped {
@@ -459,7 +516,7 @@ impl Core {
         }
         self.rec = None;
         self.saves.clear();
-        self.error = Some(error);
+        self.fault = Some(error);
         if child.kind != ChildKind::Replay || !self.state.replay || self.crashed {
             return Vec::new();
         }
@@ -468,7 +525,12 @@ impl Core {
         vec![Effect::RetryIn(RETRY_AFTER)]
     }
 
-    fn replied(&mut self, name: &str, result: Result<Option<String>, String>) -> Vec<Effect> {
+    fn replied(
+        &mut self,
+        name: &str,
+        result: Result<Option<String>, String>,
+        now: Instant,
+    ) -> Vec<Effect> {
         const NO_PATH: &str = "gpu-screen-recorder did not say where the clip is";
         match name {
             "save-replay" => {
@@ -484,11 +546,11 @@ impl Core {
                         Effect::Sound(SoundKind::ClipSaved),
                     ],
                     Ok(None) => {
-                        self.error = Some(NO_PATH.into());
+                        self.note(NO_PATH, now);
                         Vec::new()
                     }
                     Err(e) => {
-                        self.error = Some(format!("could not save the replay: {e}"));
+                        self.note(format!("could not save the replay: {e}"), now);
                         Vec::new()
                     }
                 }
@@ -501,7 +563,7 @@ impl Core {
                         Ok(_) => rec.phase = Phase::On,
                         Err(e) => {
                             self.rec = None;
-                            self.error = Some(format!("could not start the recording: {e}"));
+                            self.note(format!("could not start the recording: {e}"), now);
                         }
                     }
                 }
@@ -535,7 +597,7 @@ impl Core {
                         Effect::Sound(SoundKind::RecStop),
                     ],
                     Err(e) => {
-                        self.error = Some(e);
+                        self.note(e, now);
                         if self.kind() == Some(ChildKind::Plain) {
                             self.child = None;
                             self.output = None;
@@ -745,6 +807,7 @@ impl Worker {
                 Ok(Msg::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             }
             self.poll();
+            self.core.expire(Instant::now());
             if self.retry_at.is_some_and(|t| Instant::now() >= t) {
                 self.retry_at = None;
                 let fx = self.core.event(Event::Retry);
@@ -1363,6 +1426,86 @@ mod tests {
     }
 
     #[test]
+    fn refused_save_expires() {
+        let mut core = Core::new(defaults());
+        let t0 = Instant::now();
+        assert!(core.command(Cmd::Save(None), t0, || "G".into()).is_err());
+        assert_eq!(core.status().error.as_deref(), Some("replay is off"));
+        assert!(!core.expire(t0 + NOTICE_TTL - Duration::from_millis(1)));
+        assert!(core.status().error.is_some());
+        assert!(core.expire(t0 + NOTICE_TTL));
+        assert_eq!(core.status().error, None);
+    }
+
+    #[test]
+    fn refused_save_during_replay_clears_on_next_success() {
+        let mut core = replay_up(30);
+        cmd(&mut core, Cmd::Save(None)).unwrap();
+        core.event(reply("save-replay", Err("too early".into())));
+        assert!(core.status().error.is_some());
+        assert!(core.status().replay, "replay still runs");
+        cmd(&mut core, Cmd::Save(None)).unwrap();
+        assert_eq!(core.status().error, None);
+    }
+
+    #[test]
+    fn faults_stay() {
+        let mut core = replay_up(30);
+        core.event(Event::Moved(Err("/c/.tmp/r.mp4".into())));
+        // A newer command error shows first, then the fault again.
+        core.event(Event::ChildExited { code: Some(1) });
+        let fault = core.status().error.unwrap();
+        assert!(fault.starts_with("gpu-screen-recorder stopped"), "{fault}");
+        let t0 = Instant::now();
+        assert!(core.command(Cmd::Save(None), t0, || "G".into()).is_err());
+        assert!(core.status().error.unwrap().starts_with("replay is"));
+        core.expire(t0 + Duration::from_secs(3600));
+        assert_eq!(core.status().error, Some(fault), "sticky");
+        // Turning replay off clears it.
+        cmd(&mut core, Cmd::Replay(false)).unwrap();
+        assert_eq!(core.status().error, None);
+    }
+
+    #[test]
+    fn move_fault_survives_expiry() {
+        let mut core = replay_up(30);
+        core.event(Event::Moved(Err("/c/.tmp/r.mp4".into())));
+        core.expire(Instant::now() + Duration::from_secs(3600));
+        assert!(core.status().error.unwrap().contains("/c/.tmp/r.mp4"));
+    }
+
+    #[test]
+    fn a_retry_that_held_earns_another() {
+        let mut core = replay_up(30);
+        let t0 = Instant::now();
+        let crash = Event::ChildExited { code: Some(1) };
+        assert_eq!(
+            core.event_at(crash.clone(), t0),
+            vec![Effect::RetryIn(RETRY_AFTER)]
+        );
+        core.event_at(Event::Retry, t0 + RETRY_AFTER);
+        let up = t0 + RETRY_AFTER + Duration::from_secs(1);
+        let up_ev = || Event::ChildUp {
+            output: "HDMI-A-1".into(),
+            file: None,
+        };
+        core.event_at(up_ev(), up);
+        // Up for a minute: this crash is a new one.
+        assert_eq!(
+            core.event_at(crash.clone(), up + STABLE_AFTER),
+            vec![Effect::RetryIn(RETRY_AFTER)]
+        );
+        let t1 = up + STABLE_AFTER + RETRY_AFTER;
+        core.event_at(Event::Retry, t1);
+        core.event_at(up_ev(), t1);
+        // A quick second crash: no more retries.
+        assert!(
+            core.event_at(crash, t1 + Duration::from_secs(10))
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn spawn_failure_counts_as_crash() {
         let mut state = defaults();
         state.replay = true;
@@ -1558,6 +1701,18 @@ mod tests {
         assert_eq!(s.last_clip, Some(r.mp4s(&game)[0].clone()));
         assert_eq!(s.error, None);
         assert!(r.mp4s(&clips::tmp_dir(&r.clips())).is_empty());
+    }
+
+    #[test]
+    fn driver_refused_save_error_expires() {
+        let r = rig(false);
+        assert!(r.driver.send(Cmd::Save(None)).is_err());
+        r.wait("the error", |s| s.error.is_some());
+        let t0 = Instant::now();
+        r.wait_for("the error to go", Duration::from_secs(10), |s| {
+            s.error.is_none()
+        });
+        assert!(t0.elapsed() + Duration::from_millis(500) >= NOTICE_TTL);
     }
 
     #[test]
