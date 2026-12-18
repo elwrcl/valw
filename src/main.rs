@@ -112,6 +112,9 @@ enum Command {
     /// Internal: play the whole combo, for tuning the sounds by ear.
     #[command(name = "__combo-demo", hide = true)]
     ComboDemo,
+    /// Internal: play the gamebar sounds, for tuning them by ear.
+    #[command(name = "__gamebar-sounds", hide = true)]
+    GamebarSounds,
     /// Internal: serve a PNG from stdin as the clipboard (the editor's copy).
     #[command(name = "__clipboard", hide = true)]
     Clipboard,
@@ -241,6 +244,9 @@ fn run(cli: Cli) -> Result<()> {
         Command::Edit { file } => editor::run(&file),
         Command::CheckConfig { file } => config::check(&file),
         Command::ComboDemo => sound::demo(&config::load(&config::default_path())?.sound),
+        Command::GamebarSounds => {
+            sound::gamebar_demo(&config::load(&config::default_path())?.sound)
+        }
         Command::Toolbar { state, set, run } => {
             let config = config::load(&config::default_path())?;
             let path = toolbar::state::default_path();
@@ -536,6 +542,7 @@ mod tests {
         assert!(parses(&["backdrop"]));
         assert!(parses(&["window", "--pick"]));
         assert!(parses(&["__combo-demo"]));
+        assert!(parses(&["__gamebar-sounds"]));
         assert!(parses(&["__check-config", "c.toml"]));
         assert!(!parses(&["__check-config"]));
     }
@@ -653,6 +660,7 @@ mod tests {
         assert!(!help.contains("preview-host"), "{help}");
         assert!(!help.contains("__clipboard"), "{help}");
         assert!(!help.contains("combo-demo"), "{help}");
+        assert!(!help.contains("gamebar-sounds"), "{help}");
         assert!(!help.contains("check-config"), "{help}");
     }
 

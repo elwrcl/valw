@@ -284,6 +284,44 @@ pub fn sound(n: u8) -> Vec<f32> {
     }
 }
 
+/// A soft sine blip at `f` Hz: quick attack, gentle decay, a faint octave.
+fn blip(f: f32, len: f32) -> Vec<f32> {
+    let mut p = 0.0f32;
+    (0..samples(len))
+        .map(|i| {
+            let t = secs(i);
+            p = (p + TAU * f / RATE as f32) % TAU;
+            let env = (t / 0.004).min(1.0) * (-t / (len * 0.45)).exp();
+            env * (p.sin() + 0.15 * (2.0 * p).sin())
+        })
+        .collect()
+}
+
+const GAMEBAR_LOUDNESS: f32 = LOUDNESS * 0.7;
+
+/// Two rising blips (660, then 990 Hz): recording starts.
+pub fn rec_start() -> Vec<f32> {
+    blips(660.0, 990.0)
+}
+
+/// The mirror of [`rec_start`]: recording stopped.
+pub fn rec_stop() -> Vec<f32> {
+    blips(990.0, 660.0)
+}
+
+fn blips(first: f32, second: f32) -> Vec<f32> {
+    let mut s = blip(first, 0.075);
+    mix(&mut s, &blip(second, 0.080), 0.075, 1.0);
+    finish(s, GAMEBAR_LOUDNESS)
+}
+
+/// One soft click: a clip was saved.
+pub fn clip_saved() -> Vec<f32> {
+    let mut s = thunk(330.0, 0.007);
+    mix(&mut s, &burst(0.003, 0x0bad_cafe, 0.5), 0.0, 0.3);
+    finish(s, GAMEBAR_LOUDNESS)
+}
+
 /// 16-bit mono PCM WAV.
 pub fn wav(samples: &[f32]) -> Vec<u8> {
     let data = (samples.len() * 2) as u32;
@@ -334,6 +372,46 @@ fn normalise(s: &mut [f32], peak: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn crossings(s: &[f32]) -> usize {
+        s.windows(2).filter(|w| w[0] * w[1] < 0.0).count()
+    }
+
+    fn halves_crossings(s: &[f32]) -> (usize, usize) {
+        let (a, b) = s.split_at(s.len() / 2);
+        (crossings(a), crossings(b))
+    }
+
+    #[test]
+    fn rec_start_short() {
+        assert!(rec_start().len() <= (0.16 * RATE as f32) as usize);
+    }
+
+    #[test]
+    fn rec_start_rises() {
+        let (a, b) = halves_crossings(&rec_start());
+        assert!(b > a, "{a} {b}");
+    }
+
+    #[test]
+    fn rec_stop_falls() {
+        let (a, b) = halves_crossings(&rec_stop());
+        assert!(b < a, "{a} {b}");
+    }
+
+    #[test]
+    fn clip_saved_short() {
+        assert!(clip_saved().len() <= (0.06 * RATE as f32) as usize);
+    }
+
+    #[test]
+    fn quieter_than_shutter() {
+        let shutter = loudness(&shutter());
+        for s in [rec_start(), rec_stop(), clip_saved()] {
+            assert!(loudness(&s) < shutter);
+            assert!(peak(&s) <= 0.95);
+        }
+    }
 
     fn peak(s: &[f32]) -> f32 {
         s.iter().fold(0.0, |m, v| m.max(v.abs()))

@@ -17,12 +17,12 @@ fn runtime_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// The WAV for shot `n` in `dir`, (re)written whenever it differs from
+/// The WAV `name` in `dir`, (re)written whenever it differs from
 /// what this build synthesises: a few milliseconds, and a tuned synth or a
 /// broken file never lingers.
-fn cached(dir: &Path, n: u8) -> Result<PathBuf> {
-    let path = dir.join(format!("{n}.wav"));
-    let wav = synth::wav(&synth::sound(n));
+fn cached(dir: &Path, name: &str, samples: &[f32]) -> Result<PathBuf> {
+    let path = dir.join(format!("{name}.wav"));
+    let wav = synth::wav(samples);
     if std::fs::read(&path).ok().as_deref() != Some(wav.as_slice()) {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("could not create {}", dir.display()))?;
@@ -52,8 +52,12 @@ pub fn play(config: &config::Sound, enabled: bool) {
 }
 
 fn spawn(n: u8, volume: f32) -> Result<()> {
+    spawn_named(&n.to_string(), &synth::sound(n), volume)
+}
+
+fn spawn_named(name: &str, samples: &[f32], volume: f32) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let path = cached(&runtime_dir().join("valw-sound"), n)?;
+    let path = cached(&runtime_dir().join("valw-sound"), name, samples)?;
     let mut command = std::process::Command::new("pw-play");
     command
         .arg(format!("--volume={volume}"))
@@ -77,14 +81,50 @@ pub enum SoundKind {
     ClipSaved,
 }
 
+impl SoundKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::RecStart => "rec-start",
+            Self::RecStop => "rec-stop",
+            Self::ClipSaved => "clip-saved",
+        }
+    }
+
+    fn samples(self) -> Vec<f32> {
+        match self {
+            Self::RecStart => synth::rec_start(),
+            Self::RecStop => synth::rec_stop(),
+            Self::ClipSaved => synth::clip_saved(),
+        }
+    }
+}
+
 /// Plays a gamebar sound unless sounds are off; returns how long it lasts.
-/// A stub that only logs until the sounds are synthesised.
+/// Never fails the caller: problems are logged.
 pub fn play_kind(kind: SoundKind, config: &config::Sound) -> Option<Duration> {
     if !config.enabled {
         return None;
     }
-    tracing::debug!("gamebar sound {kind:?} (not synthesised yet)");
-    None
+    let samples = kind.samples();
+    if let Err(e) = spawn_named(kind.name(), &samples, config.volume) {
+        tracing::warn!("no {} sound: {e:#}", kind.name());
+    }
+    Some(Duration::from_secs_f32(
+        samples.len() as f32 / synth::RATE as f32,
+    ))
+}
+
+/// `valw __gamebar-sounds`: the three gamebar sounds, for tuning by ear.
+pub fn gamebar_demo(config: &config::Sound) -> Result<()> {
+    for kind in [
+        SoundKind::RecStart,
+        SoundKind::RecStop,
+        SoundKind::ClipSaved,
+    ] {
+        spawn_named(kind.name(), &kind.samples(), config.volume)?;
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    Ok(())
 }
 
 /// `valw __combo-demo`: the whole combo, for tuning by ear.
@@ -104,15 +144,36 @@ mod tests {
     fn a_stale_or_broken_file_is_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("3.wav"), b"an older synth").unwrap();
-        let path = cached(dir.path(), 3).unwrap();
+        let path = cached(dir.path(), "3", &synth::sound(3)).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), synth::wav(&synth::sound(3)));
+    }
+
+    #[test]
+    fn gamebar_sounds_are_cached_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cached(
+            dir.path(),
+            SoundKind::RecStop.name(),
+            &SoundKind::RecStop.samples(),
+        )
+        .unwrap();
+        assert!(path.ends_with("rec-stop.wav"));
+    }
+
+    #[test]
+    fn play_kind_is_silent_when_off() {
+        let config = config::Sound {
+            enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(play_kind(SoundKind::ClipSaved, &config), None);
     }
 
     #[test]
     fn the_cache_holds_seven_wavs() {
         let dir = tempfile::tempdir().unwrap();
         for n in 1..=7 {
-            let path = cached(dir.path(), n).unwrap();
+            let path = cached(dir.path(), &n.to_string(), &synth::sound(n)).unwrap();
             assert!(path.ends_with(format!("{n}.wav")));
             assert_eq!(&std::fs::read(&path).unwrap()[0..4], b"RIFF");
         }
