@@ -1,8 +1,11 @@
 //! valw's colours: palettes for the paint shader and the overlays, from
 //! Noctalia's theme, from an image, or a built-in default.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use ab_glyph::FontRef;
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
@@ -105,12 +108,104 @@ impl Pacer {
 pub fn from_noctalia_file(text: &str, mode: &str) -> Option<Palette> {
     let json: serde_json::Value = serde_json::from_str(text).ok()?;
     let m = json.get(mode)?;
-    let get = |k: &str| hex(m.get(k)?.as_str()?);
     Some(Palette {
-        base: get("mSurface")?,
-        body: get("mSecondary")?,
-        highlight: get("mPrimary")?,
+        base: pick(m, &["surface", "mSurface"])?,
+        body: pick(m, &["secondary", "mSecondary"])?,
+        highlight: pick(m, &["primary", "mPrimary"])?,
     })
+}
+
+/// Colours for state: recording, replay, and label text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Accents {
+    pub rec: [f32; 3],
+    pub replay: [f32; 3],
+    pub text: [f32; 3],
+}
+
+impl Accents {
+    pub const DEFAULT: Accents = Accents {
+        rec: [0.812, 0.463, 0.439],
+        replay: [0.549, 0.639, 0.541],
+        text: [0.941, 0.929, 0.902],
+    };
+}
+
+/// The first of `keys` (dotted paths) that holds a colour in `m`.
+fn pick(m: &serde_json::Value, keys: &[&str]) -> Option<[f32; 3]> {
+    keys.iter().find_map(|k| {
+        let v = k.split('.').try_fold(m, |v, part| v.get(part))?;
+        hex(v.as_str()?)
+    })
+}
+
+/// Accents from a Noctalia palette file at `mode`; any missing one keeps
+/// its default.
+pub fn accents_from_noctalia_file(text: &str, mode: &str) -> Accents {
+    let d = Accents::DEFAULT;
+    let Some(m) = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|j| j.get(mode).cloned())
+    else {
+        return d;
+    };
+    Accents {
+        rec: pick(&m, &["error", "mError"]).unwrap_or(d.rec),
+        replay: pick(&m, &["terminal.normal.green"]).unwrap_or(d.replay),
+        text: pick(&m, &["on_surface", "mOnSurface"]).unwrap_or(d.text),
+    }
+}
+
+/// Noctalia's current accents, or the defaults.
+// The gamebar panel (Task 8) is the first user.
+#[allow(dead_code)]
+pub fn accents() -> Accents {
+    noctalia_file()
+        .map(|(text, mode)| accents_from_noctalia_file(&text, &mode))
+        .unwrap_or(Accents::DEFAULT)
+}
+
+/// `[shell] font_family` from Noctalia's settings.
+fn font_family(text: &str) -> Option<String> {
+    let doc: toml::Table = text.parse().ok()?;
+    let family = doc.get("shell")?.get("font_family")?.as_str()?.trim();
+    (!family.is_empty()).then(|| family.to_string())
+}
+
+/// A font file, kept for the life of the process.
+fn load_font(path: &Path) -> Option<FontRef<'static>> {
+    let bytes = std::fs::read(path).ok()?;
+    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    FontRef::try_from_slice(bytes).ok()
+}
+
+/// The file fontconfig picks for `family`.
+fn fc_match(family: &str) -> Option<PathBuf> {
+    let out = Command::new("fc-match")
+        .args(["-f", "%{file}", family])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let file = String::from_utf8(out.stdout).ok()?;
+    (out.status.success() && !file.trim().is_empty()).then(|| PathBuf::from(file.trim()))
+}
+
+static FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
+    let found = std::fs::read_to_string(state_dir().join("noctalia/settings.toml"))
+        .ok()
+        .and_then(|t| font_family(&t))
+        .and_then(|f| fc_match(&f))
+        .and_then(|p| load_font(&p));
+    found.unwrap_or_else(|| {
+        tracing::debug!("using the bundled font");
+        crate::editor::text::FONT.clone()
+    })
+});
+
+/// Noctalia's shell font, else the bundled DejaVu Sans Bold.
+pub fn font() -> &'static FontRef<'static> {
+    &FONT
 }
 
 /// The dominant colours of `img`, dark to light. Icons skip transparent and
@@ -205,6 +300,12 @@ pub fn current() -> Palette {
 }
 
 fn noctalia_palette() -> Option<Palette> {
+    let (text, mode) = noctalia_file()?;
+    from_noctalia_file(&text, &mode)
+}
+
+/// The community palette file Noctalia uses and its mode.
+fn noctalia_file() -> Option<(String, String)> {
     // Noctalia keeps the live choice in its state settings (theme-mode-set
     // writes there); its config holds the initial one. Reading the files is
     // instant, unlike `noctalia msg`, and this runs before every overlay.
@@ -219,7 +320,7 @@ fn noctalia_palette() -> Option<Palette> {
     let file = state_dir()
         .join("noctalia/community-palettes")
         .join(format!("{}.json", name.replace(' ', "%20")));
-    from_noctalia_file(&std::fs::read_to_string(file).ok()?, &mode)
+    Some((std::fs::read_to_string(file).ok()?, mode))
 }
 
 fn state_dir() -> PathBuf {
@@ -257,6 +358,71 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..3).all(|i| (a[i] - b[i]).abs() < 0.01)
+    }
+
+    // A trimmed copy of Noctalia's current community palette shape.
+    const NEW_FILE: &str = r##"{"version":2,"dark":{"primary":"#cabaaa","secondary":"#73685F",
+        "error":"#cf7670","surface":"#1e1d1b","on_surface":"#f0ede6",
+        "terminal":{"normal":{"red":"#cf7670","green":"#8ca38a"}}}}"##;
+
+    #[test]
+    fn palette_new_keys() {
+        let p = from_noctalia_file(NEW_FILE, "dark").unwrap();
+        assert!(close(p.base, hex("#1e1d1b").unwrap()));
+        assert!(close(p.body, hex("#73685F").unwrap()));
+        assert!(close(p.highlight, hex("#cabaaa").unwrap()));
+        // The old m-prefixed style still parses.
+        let old = from_noctalia_file(FILE, "dark").unwrap();
+        assert!(close(old.body, hex("#73685F").unwrap()));
+    }
+
+    #[test]
+    fn accents_from_palette() {
+        let custom = r##"{"dark":{"error":"#ff0000","on_surface":"#ffffff",
+            "terminal":{"normal":{"green":"#00ff00"}}}}"##;
+        let a = accents_from_noctalia_file(custom, "dark");
+        assert!(close(a.rec, [1.0, 0.0, 0.0]));
+        assert!(close(a.replay, [0.0, 1.0, 0.0]));
+        assert!(close(a.text, [1.0, 1.0, 1.0]));
+        let old = r##"{"dark":{"mError":"#0000ff","mOnSurface":"#000000"}}"##;
+        let a = accents_from_noctalia_file(old, "dark");
+        assert!(close(a.rec, [0.0, 0.0, 1.0]));
+        assert!(close(a.text, [0.0, 0.0, 0.0]));
+        assert!(
+            close(a.replay, Accents::DEFAULT.replay),
+            "missing key: default"
+        );
+    }
+
+    #[test]
+    fn accents_default() {
+        let d = Accents::DEFAULT;
+        assert!(close(d.rec, hex("#cf7670").unwrap()));
+        assert!(close(d.replay, hex("#8ca38a").unwrap()));
+        assert!(close(d.text, hex("#f0ede6").unwrap()));
+        assert_eq!(accents_from_noctalia_file("not json", "dark"), d);
+        assert_eq!(accents_from_noctalia_file(NEW_FILE, "sepia"), d);
+    }
+
+    #[test]
+    fn font_family_from_settings() {
+        let text = "[bar]\nx = 1\n\n[shell]\nfont_family = \"Share Tech Mono\"\n";
+        assert_eq!(font_family(text).as_deref(), Some("Share Tech Mono"));
+        assert_eq!(font_family("[shell]\n"), None);
+        assert_eq!(font_family("[shell]\nfont_family = \"  \"\n"), None);
+        assert_eq!(font_family("not toml ["), None);
+    }
+
+    #[test]
+    fn font_file_falls_back() {
+        assert!(load_font(Path::new("/nonexistent/font.ttf")).is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.ttf");
+        std::fs::write(&junk, b"not a font").unwrap();
+        assert!(load_font(&junk).is_none());
+        // Whatever the machine has, font() gives a usable font.
+        use ab_glyph::Font;
+        assert_ne!(font().glyph_id('A').0, 0);
     }
 
     #[test]

@@ -29,6 +29,11 @@ pub struct Layout {
 }
 
 pub fn layout(text: &str, size: f32) -> Layout {
+    layout_with(&FONT, text, size)
+}
+
+/// `layout` in any font.
+pub fn layout_with(font: &FontRef<'_>, text: &str, size: f32) -> Layout {
     if text.is_empty() {
         return Layout {
             glyphs: Vec::new(),
@@ -37,7 +42,7 @@ pub fn layout(text: &str, size: f32) -> Layout {
             lines: Vec::new(),
         };
     }
-    let font = FONT.as_scaled(PxScale::from(size));
+    let font = font.as_scaled(PxScale::from(size));
     let mut glyphs = Vec::new();
     let mut lines = Vec::new();
     for (i, line) in text.split('\n').enumerate() {
@@ -65,11 +70,16 @@ pub fn layout(text: &str, size: f32) -> Layout {
 
 /// The outlines of `text` with its line box's top-left at `origin`.
 pub fn path(text: &str, size: f32, origin: P) -> Option<Path> {
-    let layout = layout(text, size);
-    let scale = FONT.as_scaled(PxScale::from(size)).scale_factor();
+    path_with(&FONT, text, size, origin)
+}
+
+/// `path` in any font.
+pub fn path_with(font: &FontRef<'_>, text: &str, size: f32, origin: P) -> Option<Path> {
+    let layout = layout_with(font, text, size);
+    let scale = font.as_scaled(PxScale::from(size)).scale_factor();
     let mut pb = PathBuilder::new();
     for (id, (gx, gy)) in layout.glyphs {
-        let Some(outline) = FONT.outline(id) else {
+        let Some(outline) = font.outline(id) else {
             continue;
         };
         // Font units, y up; the pen sits on the baseline.
