@@ -1,7 +1,7 @@
 //! The recording engine: a pure state machine (`Core`) and the thread that
 //! runs gpu-screen-recorder for it (`Driver`).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::state::{self, GamebarState, REPLAY_SECONDS};
+use super::state::{self, CardPos, GamebarState, REPLAY_SECONDS};
 use super::{clips, gsr};
 use crate::config;
 use crate::sound::{self, SoundKind};
@@ -34,6 +34,8 @@ pub enum Cmd {
     Record,
     Save(Option<u32>),
     Settings(GamebarState),
+    /// Card spots merged into the current state; nothing else changes.
+    Cards(BTreeMap<String, CardPos>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +157,7 @@ impl Core {
             Cmd::Record => self.record(now, game),
             Cmd::Save(secs) => self.save(secs, game),
             Cmd::Settings(s) => self.set_settings(s),
+            Cmd::Cards(cards) => self.set_cards(cards),
         }
     }
 
@@ -303,6 +306,17 @@ impl Core {
             fx.extend(self.start_replay());
         }
         Ok(fx)
+    }
+
+    /// Allowed while recording: only where cards sit, no capture change.
+    fn set_cards(&mut self, cards: BTreeMap<String, CardPos>) -> Result<Vec<Effect>, String> {
+        let mut next = self.state.clone();
+        next.cards.extend(cards);
+        if next == self.state {
+            return Ok(Vec::new());
+        }
+        self.state = next.clone();
+        Ok(vec![Effect::Persist(next)])
     }
 
     fn set_settings(&mut self, s: GamebarState) -> Result<Vec<Effect>, String> {
@@ -1089,6 +1103,47 @@ mod tests {
         s.mic = !s.mic;
         let err = cmd(&mut core, Cmd::Settings(s)).unwrap_err();
         assert!(err.contains("stop the recording first"), "{err}");
+    }
+
+    fn spot(x: f32) -> BTreeMap<String, CardPos> {
+        BTreeMap::from([(
+            "HDMI-A-1/capture".to_string(),
+            CardPos {
+                x,
+                y: 2.0,
+                shown: true,
+            },
+        )])
+    }
+
+    #[test]
+    fn cards_keep_a_settings_change() {
+        let mut core = replay_up(30);
+        let mut s = core.settings().clone();
+        s.mic = !s.mic;
+        cmd(&mut core, Cmd::Settings(s.clone())).unwrap();
+        let fx = cmd(&mut core, Cmd::Cards(spot(1.0))).unwrap();
+        let mut want = s;
+        want.cards.extend(spot(1.0));
+        assert_eq!(
+            fx,
+            vec![Effect::Persist(want.clone())],
+            "no capture effects"
+        );
+        assert_eq!(core.settings(), &want);
+        // The same spots again: nothing to write.
+        assert_eq!(cmd(&mut core, Cmd::Cards(spot(1.0))).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn cards_accepted_while_recording() {
+        let mut core = replay_up(30);
+        cmd(&mut core, Cmd::Record).unwrap();
+        let fx = cmd(&mut core, Cmd::Cards(spot(5.0))).unwrap();
+        assert!(
+            matches!(&fx[..], [Effect::Persist(s)] if s.cards == spot(5.0)),
+            "{fx:?}"
+        );
     }
 
     #[test]

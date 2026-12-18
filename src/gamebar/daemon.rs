@@ -388,11 +388,9 @@ impl Daemon {
         if changes.is_empty() {
             return;
         }
-        // The latest notified settings: no blocking on the engine while the
-        // close dissolve starts.
-        let mut next = self.status.settings.clone();
-        next.cards.extend(changes);
-        if let Err(e) = self.driver.send(Cmd::Settings(next)) {
+        // Only the cards: the engine merges them into its own state, so a
+        // setting it hasn't reported yet isn't undone.
+        if let Err(e) = self.driver.send(Cmd::Cards(changes)) {
             tracing::warn!("could not save the gamebar cards: {e}");
         }
     }
