@@ -205,6 +205,12 @@ impl Proc for ThreadProc {
     }
 }
 
+impl Drop for ThreadProc {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 impl Launcher for ThreadLauncher {
     fn launch(&self, args: &[String]) -> anyhow::Result<Box<dyn Proc>> {
         self.launched.lock().unwrap().push(args.to_vec());
@@ -235,8 +241,15 @@ mod tests {
             .launch(&["-ipc".into(), sock.to_string_lossy().into_owned()])
             .unwrap();
         assert_eq!(p.try_wait(), None);
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(p.try_wait(), Some(Some(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let code = loop {
+            if let Some(code) = p.try_wait() {
+                break code;
+            }
+            assert!(Instant::now() < deadline, "fake did not die");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(code, Some(1));
         assert_eq!(l.launched.lock().unwrap().len(), 1);
     }
 }

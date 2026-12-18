@@ -4,7 +4,7 @@ pub mod combo;
 pub mod synth;
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
@@ -67,6 +67,24 @@ fn spawn(n: u8, volume: f32) -> Result<()> {
     }
     command.spawn().context("could not start pw-play")?;
     Ok(())
+}
+
+/// The gamebar's sounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundKind {
+    RecStart,
+    RecStop,
+    ClipSaved,
+}
+
+/// Plays a gamebar sound unless sounds are off; returns how long it lasts.
+/// A stub that only logs until the sounds are synthesised.
+pub fn play_kind(kind: SoundKind, config: &config::Sound) -> Option<Duration> {
+    if !config.enabled {
+        return None;
+    }
+    tracing::debug!("gamebar sound {kind:?} (not synthesised yet)");
+    None
 }
 
 /// `valw __combo-demo`: the whole combo, for tuning by ear.

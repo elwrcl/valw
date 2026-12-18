@@ -30,7 +30,6 @@ pub fn focused_output() -> Result<Option<String>> {
 }
 
 /// The window niri has focused, if any.
-#[allow(dead_code)] // used once the daemon lands
 pub fn focused_window() -> Result<Option<Window>> {
     match request(Request::FocusedWindow)? {
         Response::FocusedWindow(window) => Ok(window),

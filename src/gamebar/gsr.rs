@@ -1,5 +1,4 @@
 //! gpu-screen-recorder: argv, launching and the `-ipc` socket client.
-#![allow(dead_code)] // used once the daemon lands
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -103,6 +102,14 @@ impl Proc for ChildProc {
     }
 }
 
+impl Drop for ChildProc {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            self.kill();
+        }
+    }
+}
+
 impl Launcher for CommandLauncher {
     fn launch(&self, args: &[String]) -> Result<Box<dyn Proc>> {
         let program = std::env::var(PROGRAM_ENV).unwrap_or_else(|_| "gpu-screen-recorder".into());
@@ -131,6 +138,7 @@ impl Client {
         loop {
             match UnixStream::connect(socket) {
                 Ok(stream) => {
+                    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
                     return Ok(Client {
                         stream,
                         buf: Vec::new(),

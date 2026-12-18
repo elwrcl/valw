@@ -85,7 +85,6 @@ impl Default for Gamebar {
 
 impl Gamebar {
     /// The clip directory with `~` and `$HOME` expanded.
-    #[allow(dead_code)] // used once the daemon lands
     pub fn clip_dir(&self) -> PathBuf {
         expand_home(&self.clip_dir, &home())
     }
