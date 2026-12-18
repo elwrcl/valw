@@ -32,8 +32,11 @@ local function capture(command)
 end
 
 -- `valw gamebar --watch` as one stream. Noctalia has no timer API, so the
--- shell restarts it 5 s after it ends (daemon gone) and says so first.
-local WATCH = "while :; do valw gamebar --watch 2>&1; echo valw-offline; sleep 5; done"
+-- shell restarts it 5 s after it ends (daemon gone) and says so first. The
+-- children run in the background and the trap kills them, so stopping or
+-- reloading the stream never leaves a watcher behind.
+local WATCH = "trap 'kill $p 2>/dev/null; exit' TERM INT HUP; "
+  .. "while :; do valw gamebar --watch 2>&1 & p=$!; wait $p; echo valw-offline; sleep 5 & p=$!; wait $p; done"
 
 -- The status of a stream line: a table, false for "daemon gone", nil for
 -- anything else (valw's own error text while it is down).
@@ -67,24 +70,24 @@ local function show(glyph, color, tooltip)
   barWidget.setGlyph(glyph)
   barWidget.setGlyphColor(color)
   barWidget.setColor(color)
-  barWidget.setTooltip(noctalia.tr(tooltip))
+  barWidget.setTooltip(tooltip)
 end
 
 local function onStatus(status)
   if status == false then
-    show("video-off", "on_surface_variant", "gamebar.offline")
+    show("video-off", "on_surface_variant", noctalia.tr("gamebar.offline"))
   elseif status.recording then
-    show("video", accent(status, "rec", "error"), "gamebar.tooltip")
-  elseif status.replay then
-    show("repeat", accent(status, "replay", "secondary"), "gamebar.tooltip")
+    show("video", accent(status, "rec", "error"), noctalia.tr("gamebar.tooltip"))
   elseif status.error ~= nil then
-    show("alert-triangle", "error", "gamebar.tooltip")
+    show("alert-triangle", "error", tostring(status.error))
+  elseif status.replay then
+    show("repeat", accent(status, "replay", "secondary"), noctalia.tr("gamebar.tooltip"))
   else
-    show("video", "on_surface", "gamebar.tooltip")
+    show("video", "on_surface", noctalia.tr("gamebar.tooltip"))
   end
 end
 
-show("video-off", "on_surface_variant", "gamebar.offline")
+show("video-off", "on_surface_variant", noctalia.tr("gamebar.offline"))
 if not noctalia.runStream(WATCH, function(line)
   local status = parseLine(line)
   if status ~= nil then

@@ -31,8 +31,11 @@ local function capture(command)
 end
 
 -- `valw gamebar --watch` as one stream. Noctalia has no timer API, so the
--- shell restarts it 5 s after it ends (daemon gone) and says so first.
-local WATCH = "while :; do valw gamebar --watch 2>&1; echo valw-offline; sleep 5; done"
+-- shell restarts it 5 s after it ends (daemon gone) and says so first. The
+-- children run in the background and the trap kills them, so stopping or
+-- reloading the stream never leaves a watcher behind.
+local WATCH = "trap 'kill $p 2>/dev/null; exit' TERM INT HUP; "
+  .. "while :; do valw gamebar --watch 2>&1 & p=$!; wait $p; echo valw-offline; sleep 5 & p=$!; wait $p; done"
 
 -- The status of a stream line: a table, false for "daemon gone", nil for
 -- anything else (valw's own error text while it is down).

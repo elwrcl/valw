@@ -1,17 +1,17 @@
 --!nonstrict
 -- The replay tile. Runs after stubs.luau and replay_tile.luau.
 
-local WATCH = "while :; do valw gamebar --watch 2>&1"
+local WATCH = "trap 'kill $p 2>/dev/null; exit' TERM INT HUP; while :; do valw gamebar --watch 2>&1 & p=$!; wait $p;"
 assert(#calls.stream == 1 and string.sub(calls.stream[1], 1, #WATCH) == WATCH, "one watch stream")
 assert(shown.label == "replay.label", "label")
 assert(shown.active == false, "inactive until told")
 
-emit("while :;", statusLine({ replay = true }))
+emit("trap ", statusLine({ replay = true }))
 assert(shown.active == true, "replay on")
-emit("while :;", statusLine({ replay = false }))
+emit("trap ", statusLine({ replay = false }))
 assert(shown.active == false, "replay off")
-emit("while :;", statusLine({ replay = true }))
-emit("while :;", "valw-offline")
+emit("trap ", statusLine({ replay = true }))
+emit("trap ", "valw-offline")
 assert(shown.active == false, "offline is inactive")
 ok("active follows the stream")
 

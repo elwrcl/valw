@@ -1,7 +1,7 @@
 --!nonstrict
 -- The gamebar bar widget. Runs after stubs.luau and gamebar.luau.
 
-local WATCH = "while :; do valw gamebar --watch 2>&1"
+local WATCH = "trap 'kill $p 2>/dev/null; exit' TERM INT HUP; while :; do valw gamebar --watch 2>&1 & p=$!; wait $p;"
 
 assert(#calls.stream == 1 and string.sub(calls.stream[1], 1, #WATCH) == WATCH, "one watch stream: " .. tostring(calls.stream[1]))
 assert(#calls.run == 0, "never through runAsync's timeout")
@@ -9,7 +9,7 @@ assert(shown.glyph == "video-off" and shown.glyphColor == "on_surface_variant", 
 ok("starts the watch stream, offline first")
 
 local function feed(fields)
-  emit("while :;", statusLine(fields))
+  emit("trap ", statusLine(fields))
 end
 
 feed({})
@@ -20,16 +20,22 @@ feed({ replay = true })
 assert(shown.glyph == "repeat" and shown.glyphColor == "#8ca38a", "replay is the theme's green")
 feed({ error = "gpu-screen-recorder is not installed" })
 assert(shown.glyph == "alert-triangle" and shown.glyphColor == "error", "error")
+assert(shown.tooltip == "gpu-screen-recorder is not installed", "error text in the tooltip")
+feed({ replay = true, error = "clip move failed" })
+assert(shown.glyph == "alert-triangle", "error outranks replay")
+feed({ recording = true, error = "x" })
+assert(shown.glyph == "video" and shown.glyphColor == "#cf7670", "recording outranks error")
+assert(shown.tooltip == "gamebar.tooltip", "static tooltip without an error")
 feed({ recording = true, accents = false })
 assert(shown.glyphColor == "error", "no accents: the recording role")
 feed({ replay = true, accents = { rec = "red", replay = "nope" } })
 assert(shown.glyphColor == "secondary", "bad accents: the replay role")
 ok("glyph per state")
 
-emit("while :;", "valw-offline")
+emit("trap ", "valw-offline")
 assert(shown.glyph == "video-off" and shown.glyphColor == "on_surface_variant", "stream ended")
 assert(shown.tooltip == "gamebar.offline", "offline tooltip")
-emit("while :;", "error: valw gamebar is not running")
+emit("trap ", "error: valw gamebar is not running")
 assert(shown.glyph == "video-off", "junk lines change nothing")
 feed({})
 assert(shown.glyph == "video" and shown.tooltip == "gamebar.tooltip", "back online")
