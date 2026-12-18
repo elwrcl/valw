@@ -1,10 +1,12 @@
 use std::fmt;
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Result, bail};
 
 use crate::config;
 use crate::error::one_line;
+use crate::gamebar::gsr;
 use crate::niri;
 use crate::wayland::Wayland;
 
@@ -156,6 +158,27 @@ pub fn check_egl(result: Result<String>) -> Check {
     }
 }
 
+/// gpu-screen-recorder: only the gamebar needs it, so a miss is a warning.
+pub fn check_gsr(version: Result<String>) -> Check {
+    match version {
+        Ok(v) => check(Level::Ok, format!("gpu-screen-recorder {v}")),
+        Err(_) => check(
+            Level::Warn,
+            "gpu-screen-recorder not found: the gamebar can't record",
+        ),
+    }
+}
+
+/// `gpu-screen-recorder --version`, using the same program as the gamebar engine.
+fn gsr_version() -> Result<String> {
+    let program = std::env::var(gsr::PROGRAM_ENV).unwrap_or_else(|_| "gpu-screen-recorder".into());
+    let output = Command::new(&program).arg("--version").output()?;
+    if !output.status.success() {
+        bail!("{program} --version failed: {}", output.status);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// Runs every check and prints one line each. Fails if any check failed.
 pub fn run() -> Result<()> {
     let mut checks = Vec::new();
@@ -177,6 +200,7 @@ pub fn run() -> Result<()> {
         Err(e) => checks.push(check(Level::Fail, format!("wayland: {}", one_line(&e)))),
     }
     checks.push(check_niri(niri::version()));
+    checks.push(check_gsr(gsr_version()));
     let config_path = config::default_path();
     checks.push(check_config(&config_path));
     if let Ok(config) = config::load(&config_path) {
@@ -302,6 +326,23 @@ mod tests {
         let file = dir.path().join("file");
         std::fs::write(&file, b"").unwrap();
         assert_eq!(check_save_dir(&file).level, Level::Fail);
+    }
+
+    #[test]
+    fn gsr_found() {
+        let c = check_gsr(Ok("6.2.3".into()));
+        assert_eq!(c.level, Level::Ok);
+        assert_eq!(c.text, "gpu-screen-recorder 6.2.3");
+    }
+
+    #[test]
+    fn gsr_missing() {
+        let c = check_gsr(Err(anyhow::anyhow!("No such file or directory")));
+        assert_eq!(c.level, Level::Warn);
+        assert_eq!(
+            c.text,
+            "gpu-screen-recorder not found: the gamebar can't record"
+        );
     }
 
     #[test]
