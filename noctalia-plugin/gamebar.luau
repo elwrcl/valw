@@ -73,13 +73,23 @@ local function show(glyph, color, tooltip)
   barWidget.setTooltip(tooltip)
 end
 
+-- The error text, if the status has one. A JSON null may decode to a
+-- sentinel rather than nil, so only a non-empty string counts.
+local function errorOf(status)
+  local e = status.error
+  if type(e) == "string" and e ~= "" then
+    return e
+  end
+  return nil
+end
+
 local function onStatus(status)
   if status == false then
     show("video-off", "on_surface_variant", noctalia.tr("gamebar.offline"))
   elseif status.recording then
     show("video", accent(status, "rec", "error"), noctalia.tr("gamebar.tooltip"))
-  elseif status.error ~= nil then
-    show("alert-triangle", "error", tostring(status.error))
+  elseif errorOf(status) ~= nil then
+    show("alert-triangle", "error", errorOf(status))
   elseif status.replay then
     show("repeat", accent(status, "replay", "secondary"), noctalia.tr("gamebar.tooltip"))
   else
