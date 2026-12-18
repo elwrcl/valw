@@ -41,9 +41,9 @@ binds {
     Mod+Shift+W     { spawn "valw" "window"; }
     Mod+Shift+Z     { spawn "valw" "zoom"; }
     Mod+Shift+T     { spawn "valw" "toolbar"; }
-    Alt+Z           { spawn "valw" "gamebar" "toggle"; }
-    Alt+F9          { spawn "valw" "gamebar" "record"; }
-    Alt+F10         { spawn "valw" "gamebar" "save"; }
+    Alt+Z repeat=false   { spawn "valw" "gamebar" "toggle"; }
+    Alt+F9 repeat=false  { spawn "valw" "gamebar" "record"; }
+    Alt+F10 repeat=false { spawn "valw" "gamebar" "save"; }
 }
 ```
 
@@ -68,17 +68,20 @@ Capture commands take `--clipboard-only`, `-o PATH` (`-` for stdout),
 
 A Game-Bar-style overlay whose first module records with
 [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/)
-(6.x; `valw doctor` checks it). Start the daemon once per session
-(`spawn-at-startup "valw" "gamebar"` in niri); the commands above talk to it
-and fail with "valw gamebar is not running" when it is off.
+(6.x; `valw doctor` checks that it is installed). Start the daemon once per
+session (`spawn-at-startup "valw" "gamebar"` in niri); it needs the
+compositor and exits with it (finishing a running recording first). The
+commands above talk to it and fail with "valw gamebar is not running" when
+it is off.
 
 - **Keys:** `Alt+Z` opens/closes the panel, `Alt+F9` starts/stops a
-  recording, `Alt+F10` saves the last 30 s of the replay buffer. The last two
-  never open the panel. Bind them with `repeat=false` in niri so holding a
-  key does not flicker the panel.
+  recording, `Alt+F10` saves the replay buffer at its configured length (30 s
+  by default). The last two never open the panel. Bind them with
+  `repeat=false` in niri (as above) so holding a key does not repeat them.
 - **Replay and recording** can run together. While a recording runs, replay
   on/off, its length (10, 30, 60, 120, 300 s) and the audio toggles are
-  locked. Replay on/off, length, `MIC` and `GAME AUDIO` are remembered in
+  locked. Changing the length or audio while replay runs restarts it, and
+  the buffer so far is lost. Replay on/off, length, `MIC` and `GAME AUDIO` are remembered in
   `$XDG_STATE_HOME/valw/gamebar.toml` and replay restarts with the daemon.
 - **Clips** land in `<clip_dir>/<Game>/<YYYY-MM-DD_HH-MM-SS>.mp4`, where
   `<Game>` is the focused window's title at save time (at start for a
@@ -100,8 +103,8 @@ and fail with "valw gamebar is not running" when it is off.
 ```toml
 [gamebar]
 clip_dir = "~/Videos/valw"
-fps = 60
-codec = "h264"          # Intel HD 4000: h264 only
+fps = 60                # 1 to 240
+codec = "h264"          # older GPUs may only encode h264
 quality = "high"
 replay_storage = "ram"
 cursor = false
@@ -139,10 +142,8 @@ style = "paint"   # or "nier": Noctalia-coloured NieR background
 enabled = true
 volume = 0.9
 combo_reset_secs = 5
-
-[gamebar]   # see "gamebar" above
-fps = 60
-codec = "h264"
 ```
+
+The `[gamebar]` keys are under [gamebar](#gamebar) above.
 
 logs are in `~/.local/state/valw/logs/`.
