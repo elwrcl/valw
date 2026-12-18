@@ -55,9 +55,10 @@ pub enum Effect {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// The child's socket answers.
+    /// The child's socket answers. `file` is a plain recording's `-o` file.
     ChildUp {
         output: String,
+        file: Option<PathBuf>,
     },
     ChildExited {
         code: Option<i32>,
@@ -88,6 +89,8 @@ enum Phase {
 struct Rec {
     since: Instant,
     game: String,
+    /// A plain recording's file, once its child is up.
+    file: Option<PathBuf>,
     phase: Phase,
 }
 
@@ -157,7 +160,7 @@ impl Core {
 
     pub fn event(&mut self, ev: Event) -> Vec<Effect> {
         match ev {
-            Event::ChildUp { output } => {
+            Event::ChildUp { output, file } => {
                 if let Some(child) = &mut self.child {
                     child.up = true;
                     self.output = Some(output);
@@ -167,6 +170,7 @@ impl Core {
                         && rec.phase == Phase::Starting
                     {
                         rec.phase = Phase::On;
+                        rec.file = file;
                     }
                 }
                 Vec::new()
@@ -225,6 +229,28 @@ impl Core {
             last_clip: self.last_clip.clone(),
             output: self.output.clone(),
             settings: self.state.clone(),
+        }
+    }
+
+    /// A recording is starting, running or stopping.
+    pub fn recording(&self) -> bool {
+        self.rec.is_some()
+    }
+
+    /// Effects to finish a running recording before the child is killed.
+    pub fn shutdown(&mut self) -> Vec<Effect> {
+        let plain = self.kind() == Some(ChildKind::Plain);
+        match &mut self.rec {
+            Some(rec) if rec.phase == Phase::On => {
+                rec.phase = Phase::Stopping;
+                let name = if plain {
+                    "stop"
+                } else {
+                    "stop-replay-recording"
+                };
+                vec![Effect::Request(name, None)]
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -369,6 +395,7 @@ impl Core {
         self.rec = Some(Rec {
             since: now,
             game: game(),
+            file: None,
             phase: Phase::Starting,
         });
         Ok(fx)
@@ -379,16 +406,20 @@ impl Core {
         secs: Option<u32>,
         game: impl FnOnce() -> String,
     ) -> Result<Vec<Effect>, String> {
-        match self.child {
+        let refused = match self.child {
             Some(Child {
                 kind: ChildKind::Replay,
                 up: true,
-            }) => {}
+            }) => None,
             Some(Child {
                 kind: ChildKind::Replay,
                 up: false,
-            }) => return Err("replay is still starting".into()),
-            _ => return Err("replay is off".into()),
+            }) => Some("replay is still starting"),
+            _ => Some("replay is off"),
+        };
+        if let Some(msg) = refused {
+            self.error = Some(msg.into());
+            return Err(msg.into());
         }
         let seconds = secs.unwrap_or(self.state.replay_seconds);
         if seconds == 0 {
@@ -471,20 +502,26 @@ impl Core {
                     return Vec::new();
                 }
                 let rec = self.rec.take().expect("checked above");
-                match result {
-                    Ok(Some(from)) => vec![
+                // A plain recording's file is known: gsr may finish it and
+                // exit without a usable reply.
+                let from = match result {
+                    Ok(Some(from)) => Ok(PathBuf::from(from)),
+                    Ok(None) => rec.file.ok_or_else(|| NO_PATH.to_string()),
+                    Err(e) => rec
+                        .file
+                        .inspect(|f| tracing::warn!("stop failed ({e}); taking {}", f.display()))
+                        .ok_or_else(|| format!("could not stop the recording: {e}")),
+                };
+                match from {
+                    Ok(from) => vec![
                         Effect::Move {
-                            from: from.into(),
+                            from,
                             game: rec.game,
                         },
                         Effect::Sound(SoundKind::RecStop),
                     ],
-                    Ok(None) => {
-                        self.error = Some(NO_PATH.into());
-                        Vec::new()
-                    }
                     Err(e) => {
-                        self.error = Some(format!("could not stop the recording: {e}"));
+                        self.error = Some(e);
                         if self.kind() == Some(ChildKind::Plain) {
                             self.child = None;
                             self.output = None;
@@ -554,7 +591,6 @@ impl Driver {
             tx: tx.clone(),
             child: None,
             generation: 0,
-            plain_out: None,
             retry_at: None,
         };
         let thread = std::thread::Builder::new()
@@ -618,6 +654,8 @@ const POLL: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Saving a long replay or finishing a long recording can take a while.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a shutdown waits for a recording to be finished.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Running {
     proc: Box<dyn gsr::Proc>,
@@ -642,8 +680,6 @@ struct Worker {
     child: Option<Running>,
     /// Bumped per launch; events from older children are dropped.
     generation: u64,
-    /// The plain recording's `-o` file, in case gsr's reply has no path.
-    plain_out: Option<PathBuf>,
     retry_at: Option<Instant>,
 }
 
@@ -692,26 +728,44 @@ impl Worker {
                 last = now;
             }
         }
+        self.finish(&rx);
+        notify(self.core.status());
+    }
+
+    /// Stops a running recording so gsr can finish its file, then lets the
+    /// child go (killed on drop).
+    fn finish(&mut self, rx: &Receiver<Msg>) {
+        let fx = self.core.shutdown();
+        if fx.is_empty() {
+            return;
+        }
+        self.apply(fx);
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while self.core.recording() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::warn!("gpu-screen-recorder did not finish the recording in time");
+                break;
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(Msg::Child(generation, ev)) if generation == self.generation => {
+                    self.child_event(ev);
+                }
+                Ok(Msg::Cmd(_, reply)) => {
+                    let _ = reply.send(Err("the recording engine is stopping".into()));
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.poll();
+        }
+        self.child = None;
     }
 
     fn child_event(&mut self, ev: Event) {
-        let ev = match ev {
-            Event::ChildFailed { .. } => {
-                self.child = None;
-                ev
-            }
-            Event::Replied {
-                name: "stop",
-                result: Ok(None),
-            } => Event::Replied {
-                name: "stop",
-                result: Ok(self
-                    .plain_out
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())),
-            },
-            ev => ev,
-        };
+        if matches!(ev, Event::ChildFailed { .. }) {
+            self.child = None;
+        }
         let fx = self.core.event(ev);
         self.apply(fx);
     }
@@ -800,13 +854,11 @@ impl Worker {
             socket: socket.clone(),
         };
         let args = gsr::args(&spec, &self.cfg);
-        if kind == ChildKind::Plain {
-            self.plain_out = args
-                .iter()
-                .position(|a| a == "-o")
-                .and_then(|i| args.get(i + 1))
-                .map(PathBuf::from);
-        }
+        let file = (kind == ChildKind::Plain)
+            .then(|| args.iter().position(|a| a == "-o"))
+            .flatten()
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from);
         let proc = self
             .deps
             .launcher
@@ -817,7 +869,7 @@ impl Worker {
         let (events, generation) = (self.tx.clone(), self.generation);
         std::thread::Builder::new()
             .name("gamebar-gsr-ipc".into())
-            .spawn(move || ipc(&socket, output, queue, events, generation))
+            .spawn(move || ipc(&socket, output, file, queue, events, generation))
             .map_err(|e| e.to_string())?;
         self.child = Some(Running { proc, requests });
         Ok(())
@@ -829,6 +881,7 @@ impl Worker {
 fn ipc(
     socket: &Path,
     output: String,
+    file: Option<PathBuf>,
     queue: Receiver<(&'static str, Option<Value>)>,
     events: Sender<Msg>,
     generation: u64,
@@ -843,7 +896,7 @@ fn ipc(
             return;
         }
     };
-    if !send(Event::ChildUp { output }) {
+    if !send(Event::ChildUp { output, file }) {
         return;
     }
     for (name, data) in queue {
@@ -892,6 +945,7 @@ mod tests {
         assert!(!core.status().replay, "not up before the socket answers");
         core.event(Event::ChildUp {
             output: "HDMI-A-1".into(),
+            file: None,
         });
         assert!(core.status().replay);
         core
@@ -945,6 +999,7 @@ mod tests {
     fn save_without_replay_errors() {
         let mut core = Core::new(defaults());
         assert_eq!(cmd(&mut core, Cmd::Save(None)), Err("replay is off".into()));
+        assert_eq!(core.status().error.as_deref(), Some("replay is off"));
     }
 
     #[test]
@@ -1065,6 +1120,7 @@ mod tests {
         );
         core.event(Event::ChildUp {
             output: "DP-1".into(),
+            file: None,
         });
         assert_eq!(core.status().output.as_deref(), Some("DP-1"));
         let fx = cmd(&mut core, Cmd::Replay(false)).unwrap();
@@ -1084,6 +1140,7 @@ mod tests {
         );
         core.event(Event::ChildUp {
             output: "DP-1".into(),
+            file: None,
         });
         assert!(core.status().recording.is_some());
         assert!(!core.status().replay);
@@ -1097,6 +1154,7 @@ mod tests {
         cmd(&mut core, Cmd::Record).unwrap();
         core.event(Event::ChildUp {
             output: "DP-1".into(),
+            file: None,
         });
         assert_eq!(
             cmd(&mut core, Cmd::Record).unwrap(),
@@ -1128,12 +1186,73 @@ mod tests {
         cmd(&mut core, Cmd::Record).unwrap();
         core.event(Event::ChildUp {
             output: "DP-1".into(),
+            file: None,
         });
         cmd(&mut core, Cmd::Record).unwrap();
         core.event(reply("stop", Ok(Some("/t/rec.mp4".into()))));
         assert!(core.event(Event::ChildExited { code: Some(0) }).is_empty());
         assert_eq!(core.status().error, None);
         assert!(cmd(&mut core, Cmd::Replay(true)).is_ok());
+    }
+
+    fn plain_on(file: Option<&str>) -> Core {
+        let mut core = Core::new(defaults());
+        cmd(&mut core, Cmd::Record).unwrap();
+        core.event(Event::ChildUp {
+            output: "DP-1".into(),
+            file: file.map(PathBuf::from),
+        });
+        assert_eq!(
+            cmd(&mut core, Cmd::Record).unwrap(),
+            vec![Effect::Request("stop", None)]
+        );
+        core
+    }
+
+    #[test]
+    fn plain_stop_error_moves_the_known_file() {
+        let mut core = plain_on(Some("/c/.tmp/rec-1.mp4"));
+        // gsr finished the file and closed the socket before replying.
+        let fx = core.event(reply("stop", Err("closed the socket".into())));
+        assert_eq!(
+            fx,
+            vec![
+                Effect::Move {
+                    from: "/c/.tmp/rec-1.mp4".into(),
+                    game: "G".into()
+                },
+                Effect::Sound(SoundKind::RecStop)
+            ]
+        );
+        core.event(Event::ChildExited { code: Some(0) });
+        assert_eq!(core.status().error, None);
+    }
+
+    #[test]
+    fn plain_stop_no_path_uses_the_known_file() {
+        let mut core = plain_on(Some("/c/.tmp/rec-1.mp4"));
+        let fx = core.event(reply("stop", Ok(None)));
+        assert!(
+            matches!(&fx[0], Effect::Move { from, .. } if from == Path::new("/c/.tmp/rec-1.mp4"))
+        );
+    }
+
+    #[test]
+    fn shutdown_stops_a_recording() {
+        let mut core = plain_on(None);
+        core.event(reply("stop", Ok(Some("/t/a.mp4".into()))));
+        core.event(Event::ChildExited { code: Some(0) });
+        assert!(core.shutdown().is_empty(), "nothing running");
+        let mut core = replay_up(30);
+        cmd(&mut core, Cmd::Record).unwrap();
+        core.event(reply("start-replay-recording", Ok(None)));
+        assert_eq!(
+            core.shutdown(),
+            vec![Effect::Request("stop-replay-recording", None)]
+        );
+        assert!(core.recording());
+        core.event(reply("stop-replay-recording", Ok(Some("/t/v.mp4".into()))));
+        assert!(!core.recording());
     }
 
     #[test]
@@ -1153,6 +1272,7 @@ mod tests {
         );
         core.event(Event::ChildUp {
             output: "HDMI-A-1".into(),
+            file: None,
         });
         assert!(core.status().replay);
         let fx = core.event(Event::ChildExited { code: Some(1) });
@@ -1276,13 +1396,23 @@ mod tests {
         }
 
         fn wait(&self, what: &str, cond: impl Fn(&Status) -> bool) -> Status {
-            wait_until(what, || self.seen.lock().unwrap().last().is_some_and(&cond));
+            self.wait_for(what, Duration::from_secs(10), cond)
+        }
+
+        fn wait_for(&self, what: &str, limit: Duration, cond: impl Fn(&Status) -> bool) -> Status {
+            wait_long(what, limit, || {
+                self.seen.lock().unwrap().last().is_some_and(&cond)
+            });
             self.last()
         }
     }
 
     fn wait_until(what: &str, cond: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        wait_long(what, Duration::from_secs(10), cond)
+    }
+
+    fn wait_long(what: &str, limit: Duration, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + limit;
         while !cond() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
@@ -1396,18 +1526,70 @@ mod tests {
         };
         let launched = launcher.launched.clone();
         let r = rig_with(true, Box::new(launcher), launched);
-        r.wait("first crash", |s| s.error.is_some());
-        // The retry comes after 5 s.
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while r.launched.lock().unwrap().len() < 2 {
-            assert!(Instant::now() < deadline, "no retry");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        r.wait("second crash", |s| s.error.is_some() && !s.replay);
-        std::thread::sleep(Duration::from_millis(700));
-        assert_eq!(r.launched.lock().unwrap().len(), 2, "retried twice");
+        let long = Duration::from_secs(15);
+        r.wait_for("first crash", long, |s| s.error.is_some() && !s.replay);
+        assert_eq!(r.launched.lock().unwrap().len(), 1);
+        let crashed_at = r.seen.lock().unwrap().len();
+        // The retry comes after 5 s, comes up, then dies too. Look at the
+        // history: the up window is short.
+        let up_again = || {
+            let seen = r.seen.lock().unwrap();
+            seen[crashed_at..].iter().position(|s| s.replay)
+        };
+        wait_long("retry up", long, || up_again().is_some());
+        assert_eq!(r.launched.lock().unwrap().len(), 2);
+        let up = crashed_at + up_again().unwrap();
+        wait_long("second crash", long, || {
+            let seen = r.seen.lock().unwrap();
+            seen[up..].iter().any(|s| s.error.is_some() && !s.replay)
+        });
         let s = r.last();
-        assert!(!s.replay);
         assert!(s.error.unwrap().starts_with("gpu-screen-recorder stopped"));
+        // No third try, even after the retry delay has passed again.
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(r.launched.lock().unwrap().len(), 2, "retried twice");
+        assert!(!r.last().replay);
+    }
+
+    #[test]
+    fn driver_plain_stop_without_reply_keeps_the_clip() {
+        let launcher = ThreadLauncher {
+            stop_without_reply: true,
+            ..Default::default()
+        };
+        let launched = launcher.launched.clone();
+        let r = rig_with(false, Box::new(launcher), launched);
+        r.driver.send(Cmd::Record).unwrap();
+        r.wait("recording", |s| s.recording.is_some());
+        r.driver.send(Cmd::Record).unwrap();
+        let game = r.clips().join(GAME);
+        wait_until("a clip", || r.mp4s(&game).len() == 1);
+        let s = r.wait("last clip", |s| s.last_clip.is_some());
+        assert_eq!(s.error, None);
+        assert!(s.recording.is_none());
+    }
+
+    fn dropped_mid_recording(replay: bool) {
+        let r = rig(replay);
+        if replay {
+            r.wait("replay up", |s| s.replay);
+        }
+        r.driver.send(Cmd::Record).unwrap();
+        r.wait("recording", |s| s.recording.is_some());
+        let Rig { dir, driver, .. } = r;
+        drop(driver);
+        let game = dir.path().join("clips").join(GAME);
+        let n = std::fs::read_dir(&game).map_or(0, |d| d.count());
+        assert_eq!(n, 1, "no clip in {}", game.display());
+    }
+
+    #[test]
+    fn drop_finishes_a_plain_recording() {
+        dropped_mid_recording(false);
+    }
+
+    #[test]
+    fn drop_finishes_a_replay_recording() {
+        dropped_mid_recording(true);
     }
 }

@@ -96,7 +96,17 @@ struct Conn {
     buf: Vec<u8>,
 }
 
-fn serve(args: &[String], stop: &AtomicBool, die_after: Option<Duration>) -> i32 {
+/// Misbehaviour for tests.
+#[derive(Clone, Copy, Default)]
+struct Quirks {
+    /// Exit with code 1 after this delay.
+    die_after: Option<Duration>,
+    /// A plain `stop` writes the file and exits without replying.
+    stop_without_reply: bool,
+}
+
+fn serve(args: &[String], stop: &AtomicBool, quirks: Quirks) -> i32 {
+    let die_after = quirks.die_after;
     let o = parse(args);
     let _ = std::fs::remove_file(&o.socket);
     let Ok(listener) = UnixListener::bind(&o.socket) else {
@@ -138,6 +148,12 @@ fn serve(args: &[String], stop: &AtomicBool, die_after: Option<Duration>) -> i32
                 let raw: Vec<u8> = conns[i].buf.drain(..=pos).collect();
                 let req: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
                 let id = req["id"].as_u64().unwrap_or(0);
+                if quirks.stop_without_reply && !o.replay && req["name"] == "stop" {
+                    if let Some(file) = &o.out {
+                        let _ = std::fs::write(file, b"fake mp4");
+                    }
+                    break 'main;
+                }
                 let (res, exit) = match req["name"].as_str() {
                     Some(name) => handle(&o, name, &mut recording, &mut n),
                     None => (Err("invalid request".into()), false),
@@ -168,13 +184,15 @@ fn serve(args: &[String], stop: &AtomicBool, die_after: Option<Duration>) -> i32
 
 /// Speaks gsr's `-ipc` protocol until `stop` or a `stop` request.
 pub fn run(args: Vec<String>, stop: Arc<AtomicBool>) -> i32 {
-    serve(&args, &stop, None)
+    serve(&args, &stop, Quirks::default())
 }
 
 #[derive(Default)]
 pub struct ThreadLauncher {
     /// Exit with code 1 after this delay (crash tests).
     pub die_after: Option<Duration>,
+    /// A plain `stop` writes the file and exits without replying.
+    pub stop_without_reply: bool,
     pub launched: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
@@ -215,8 +233,12 @@ impl Launcher for ThreadLauncher {
     fn launch(&self, args: &[String]) -> anyhow::Result<Box<dyn Proc>> {
         self.launched.lock().unwrap().push(args.to_vec());
         let stop = Arc::new(AtomicBool::new(false));
-        let (a, s, die) = (args.to_vec(), stop.clone(), self.die_after);
-        let handle = std::thread::spawn(move || serve(&a, &s, die));
+        let quirks = Quirks {
+            die_after: self.die_after,
+            stop_without_reply: self.stop_without_reply,
+        };
+        let (a, s) = (args.to_vec(), stop.clone());
+        let handle = std::thread::spawn(move || serve(&a, &s, quirks));
         Ok(Box::new(ThreadProc {
             stop,
             handle: Some(handle),
