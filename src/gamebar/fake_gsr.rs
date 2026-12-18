@@ -3,7 +3,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -205,13 +205,23 @@ pub struct ThreadLauncher {
     pub ignore_stop: bool,
     /// Stopping a recording takes this long.
     pub stop_delay: Option<Duration>,
+    /// SIGINT does nothing; only a kill stops it.
+    pub ignore_interrupt: bool,
     pub launched: Arc<Mutex<Vec<Vec<String>>>>,
+    /// "int" and "kill", in the order the fakes got them.
+    pub signals: Arc<Mutex<Vec<&'static str>>>,
+    /// Per launch: how many fakes from this launcher were still running.
+    pub overlaps: Arc<Mutex<Vec<usize>>>,
+    /// Fakes from this launcher still running (shared by its clones).
+    pub alive: Arc<AtomicUsize>,
 }
 
 struct ThreadProc {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<i32>>,
     code: Option<i32>,
+    ignore_interrupt: bool,
+    signals: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Proc for ThreadProc {
@@ -227,9 +237,19 @@ impl Proc for ThreadProc {
         None
     }
 
+    fn interrupt(&mut self) {
+        self.signals.lock().unwrap().push("int");
+        if !self.ignore_interrupt {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn kill(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
+            if !h.is_finished() {
+                self.signals.lock().unwrap().push("kill");
+            }
             self.code = h.join().ok();
         }
     }
@@ -244,6 +264,11 @@ impl Drop for ThreadProc {
 impl Launcher for ThreadLauncher {
     fn launch(&self, args: &[String]) -> anyhow::Result<Box<dyn Proc>> {
         self.launched.lock().unwrap().push(args.to_vec());
+        let alive = self.alive.clone();
+        self.overlaps
+            .lock()
+            .unwrap()
+            .push(alive.load(Ordering::SeqCst));
         let stop = Arc::new(AtomicBool::new(false));
         let quirks = Quirks {
             die_after: self.die_after,
@@ -252,11 +277,18 @@ impl Launcher for ThreadLauncher {
             stop_delay: self.stop_delay,
         };
         let (a, s) = (args.to_vec(), stop.clone());
-        let handle = std::thread::spawn(move || serve(&a, &s, quirks));
+        alive.fetch_add(1, Ordering::SeqCst);
+        let handle = std::thread::spawn(move || {
+            let code = serve(&a, &s, quirks);
+            alive.fetch_sub(1, Ordering::SeqCst);
+            code
+        });
         Ok(Box::new(ThreadProc {
             stop,
             handle: Some(handle),
             code: None,
+            ignore_interrupt: self.ignore_interrupt,
+            signals: self.signals.clone(),
         }))
     }
 }

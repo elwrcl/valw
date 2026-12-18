@@ -75,7 +75,28 @@ pub trait Proc: Send {
     /// `None` = still running; `Some(code)` = exited (`code` is `None` when
     /// killed by a signal).
     fn try_wait(&mut self) -> Option<Option<i32>>;
+    /// Asks it to finish (SIGINT): gsr closes its files and exits.
+    fn interrupt(&mut self);
     fn kill(&mut self);
+}
+
+/// Stops `proc` the gentle way, so its files stay playable (and a disk
+/// replay buffer is cleaned up): SIGINT, then SIGKILL if it is still
+/// running after `grace`. Returns once it is gone.
+pub fn stop(proc: &mut dyn Proc, grace: Duration) {
+    if proc.try_wait().is_some() {
+        return;
+    }
+    proc.interrupt();
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if proc.try_wait().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tracing::warn!("gpu-screen-recorder did not stop in time; killing it");
+    proc.kill();
 }
 
 pub trait Launcher: Send + Sync {
@@ -93,6 +114,14 @@ impl Proc for ChildProc {
             Ok(Some(status)) => Some(status.code()),
             Ok(None) => None,
             Err(_) => Some(None),
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if let Ok(pid) = libc::pid_t::try_from(self.0.id()) {
+            // SAFETY: plain kill(2); the child is not reaped yet, so the pid
+            // is still ours.
+            unsafe { libc::kill(pid, libc::SIGINT) };
         }
     }
 
@@ -455,6 +484,44 @@ mod tests {
         assert_eq!(orphan.try_wait(), None, "left alone");
         assert!(UnixStream::connect(&sock).is_ok(), "its socket kept");
         orphan.kill();
+    }
+
+    #[test]
+    fn stop_interrupts_first() {
+        let mut child = spawn("sleep", &s(&["30"])).unwrap();
+        let t0 = Instant::now();
+        stop(&mut *child, Duration::from_secs(5));
+        assert!(t0.elapsed() < Duration::from_secs(2), "SIGINT was enough");
+        assert_eq!(child.try_wait(), Some(None));
+    }
+
+    #[test]
+    fn stop_kills_after_the_grace() {
+        let script = "trap '' INT; while :; do sleep 0.05; done";
+        let mut child = spawn("sh", &s(&["-c", script])).unwrap();
+        // Let the shell set its trap.
+        std::thread::sleep(Duration::from_millis(200));
+        let t0 = Instant::now();
+        stop(&mut *child, Duration::from_millis(300));
+        assert!(t0.elapsed() >= Duration::from_millis(300));
+        assert!(child.try_wait().is_some(), "gone");
+    }
+
+    #[test]
+    fn stop_fake_gently() {
+        let dir = tempfile::tempdir().unwrap();
+        for stubborn in [false, true] {
+            let l = ThreadLauncher {
+                ignore_interrupt: stubborn,
+                ..Default::default()
+            };
+            let sock = dir.path().join("g.sock");
+            let mut p = l.launch(&s(&["-ipc", sock.to_str().unwrap()])).unwrap();
+            stop(&mut *p, Duration::from_millis(200));
+            assert!(p.try_wait().is_some());
+            let want: &[&str] = if stubborn { &["int", "kill"] } else { &["int"] };
+            assert_eq!(*l.signals.lock().unwrap(), want);
+        }
     }
 
     #[test]

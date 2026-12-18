@@ -294,6 +294,9 @@ pub fn elapsed(secs: u64) -> String {
     }
 }
 
+/// Under the length and audio toggles while replay runs.
+pub const RESTART_HINT: &str = "CHANGES RESTART REPLAY";
+
 /// The CAPTURE card's body.
 pub fn capture(cx: &mut Cx, rect: Rect, status: &StatusJson) {
     let p = capture_parts();
@@ -374,6 +377,12 @@ pub fn capture(cx: &mut Cx, rect: Rect, status: &StatusJson) {
     ] {
         cx.text(label, at(row), Align::Left, PAD, text, en);
         cx.toggle(at(toggle), on, text, !locked);
+    }
+
+    // Spec 3.2: changing these while replay runs restarts it and the
+    // buffer is lost; say so while that is true.
+    if status.replay && !locked {
+        cx.text(RESTART_HINT, at(p.hint_row), Align::Left, PAD, text, OFF);
     }
 
     // OUTPUT and the status line.
@@ -535,6 +544,45 @@ mod tests {
             ..p.replay_row
         };
         assert!(count(&idle, row, Accents::DEFAULT.replay) > 10);
+    }
+
+    /// Pixels that differ between `a` and `b` inside `r`.
+    fn diff(a: &Pixmap, b: &Pixmap, r: Rect) -> usize {
+        let mut n = 0;
+        for y in r.y as u32..(r.y + r.h) as u32 {
+            for x in r.x as u32..(r.x + r.w) as u32 {
+                if a.pixel(x, y) != b.pixel(x, y) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn restart_hint_only_while_replay_runs() {
+        let (board, on) = render(&status(), (1366, 768), 1.0);
+        let off = StatusJson {
+            replay: false,
+            ..status()
+        };
+        let (_, off) = render(&off, (1366, 768), 1.0);
+        let rec = StatusJson {
+            recording: true,
+            recording_secs: Some(3),
+            ..status()
+        };
+        let (_, rec) = render(&rec, (1366, 768), 1.0);
+        let cap = board.cards[0].rect;
+        let p = crate::gamebar::panel::layout::capture_parts();
+        let hint = Rect {
+            x: cap.x + p.hint_row.x,
+            y: cap.y + p.hint_row.y,
+            ..p.hint_row
+        };
+        assert!(diff(&on, &off, hint) > 20, "drawn while replay runs");
+        // Locked while recording: nothing to restart, no hint.
+        assert_eq!(diff(&off, &rec, hint), 0);
     }
 
     #[test]

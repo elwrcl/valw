@@ -743,15 +743,19 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a shutdown waits for a recording to be finished.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long gsr gets to exit on SIGINT before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 struct Running {
     proc: Box<dyn gsr::Proc>,
     requests: Sender<(&'static str, Option<Value>)>,
 }
 
+/// Dropping it stops gsr gently and waits until it is gone, so the next
+/// child never runs next to it.
 impl Drop for Running {
     fn drop(&mut self) {
-        self.proc.kill();
+        gsr::stop(&mut *self.proc, STOP_GRACE);
     }
 }
 
@@ -824,7 +828,7 @@ impl Worker {
     }
 
     /// Stops a running recording so gsr can finish its file, then lets the
-    /// child go (killed on drop).
+    /// child go (stopped on drop).
     fn finish(&mut self, rx: &Receiver<Msg>) {
         let fx = self.core.shutdown();
         if fx.is_empty() {
@@ -1688,6 +1692,48 @@ mod tests {
         assert!(r.launched.lock().unwrap().is_empty(), "no second recorder");
         assert_eq!(old.try_wait(), None);
         old.kill();
+    }
+
+    #[test]
+    fn replay_off_and_restart_stop_gently() {
+        let launcher = ThreadLauncher::default();
+        let (launched, signals, overlaps) = (
+            launcher.launched.clone(),
+            launcher.signals.clone(),
+            launcher.overlaps.clone(),
+        );
+        let r = rig_with(true, Box::new(launcher), launched);
+        r.wait("replay up", |s| s.replay);
+        let mut s = r.driver.status().unwrap().settings;
+        s.mic = !s.mic;
+        r.driver.send(Cmd::Settings(s)).unwrap();
+        wait_until("a restart", || r.launched.lock().unwrap().len() == 2);
+        r.wait("replay up again", |s| s.replay);
+        r.driver.send(Cmd::Replay(false)).unwrap();
+        r.wait("replay off", |s| !s.replay);
+        assert_eq!(*signals.lock().unwrap(), ["int", "int"], "never killed");
+        assert_eq!(*overlaps.lock().unwrap(), [0, 0], "never two at once");
+    }
+
+    #[test]
+    fn a_stubborn_child_is_killed_before_the_next() {
+        let launcher = ThreadLauncher {
+            ignore_interrupt: true,
+            ..Default::default()
+        };
+        let (launched, signals, overlaps) = (
+            launcher.launched.clone(),
+            launcher.signals.clone(),
+            launcher.overlaps.clone(),
+        );
+        let r = rig_with(true, Box::new(launcher), launched);
+        r.wait("replay up", |s| s.replay);
+        let mut s = r.driver.status().unwrap().settings;
+        s.game_audio = !s.game_audio;
+        r.driver.send(Cmd::Settings(s)).unwrap();
+        wait_until("a restart", || r.launched.lock().unwrap().len() == 2);
+        assert_eq!(*signals.lock().unwrap(), ["int", "kill"]);
+        assert_eq!(*overlaps.lock().unwrap(), [0, 0], "never two at once");
     }
 
     #[test]

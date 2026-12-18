@@ -249,6 +249,9 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>)> {
     if !(1..=60).contains(&config.sound.combo_reset_secs) {
         bail!("sound.combo_reset_secs must be between 1 and 60");
     }
+    if !(1..=240).contains(&config.gamebar.fps) {
+        bail!("gamebar.fps must be between 1 and 240");
+    }
     Ok((config, unknown))
 }
 
@@ -475,6 +478,17 @@ mod tests {
         assert_eq!(config.gamebar.fps, 60);
         assert_eq!(config.gamebar.codec, Codec::H264);
         assert_eq!(config.gamebar.replay_storage, Storage::Ram);
+    }
+
+    #[test]
+    fn gamebar_fps_checked() {
+        for bad in ["0", "241", "100000"] {
+            let err = parse(&format!("[gamebar]\nfps = {bad}\n")).unwrap_err();
+            assert_eq!(err.to_string(), "gamebar.fps must be between 1 and 240");
+        }
+        for good in ["1", "30", "240"] {
+            assert!(parse(&format!("[gamebar]\nfps = {good}\n")).is_ok());
+        }
     }
 
     #[test]

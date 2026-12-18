@@ -177,7 +177,6 @@ fn load_font(path: &Path) -> Option<FontRef<'static>> {
     FontRef::try_from_slice(bytes).ok()
 }
 
-/// The file fontconfig picks for `family`.
 /// The file from fc-match's `%{family}\n%{file}` output, only if `family`
 /// is among the matched families (fontconfig otherwise returns its
 /// closest font).

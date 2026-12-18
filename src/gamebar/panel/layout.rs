@@ -201,11 +201,15 @@ pub struct CaptureParts {
     pub mic_toggle: Rect,
     pub audio_row: Rect,
     pub audio_toggle: Rect,
+    /// Under the audio toggles: says that changes restart the replay.
+    pub hint_row: Rect,
     pub output_row: Rect,
     pub status_row: Rect,
 }
 
-pub const CAPTURE_SIZE: (f32, f32) = (272.0, HEADER + PAD + 6.0 * ROW + GRID);
+/// The restart hint's row, shorter than a control row.
+pub const HINT: f32 = 16.0;
+pub const CAPTURE_SIZE: (f32, f32) = (272.0, HEADER + PAD + 6.0 * ROW + HINT + GRID);
 pub const TOGGLE: (f32, f32) = (26.0, 10.0);
 pub const CHIP_W: f32 = 44.0;
 
@@ -246,6 +250,12 @@ pub fn capture_parts() -> CaptureParts {
         ..save
     };
     let (mic_row, audio_row) = (row(2), row(3));
+    let hint_row = Rect { h: HINT, ..row(4) };
+    // The rows under the hint move down by its height.
+    let below = |i: usize| Rect {
+        y: row(i).y + HINT,
+        ..row(i)
+    };
     CaptureParts {
         replay_row,
         replay_toggle,
@@ -256,8 +266,9 @@ pub fn capture_parts() -> CaptureParts {
         mic_toggle: toggle(mic_row),
         audio_row,
         audio_toggle: toggle(audio_row),
-        output_row: row(4),
-        status_row: row(5),
+        hint_row,
+        output_row: below(4),
+        status_row: below(5),
     }
 }
 
@@ -634,6 +645,7 @@ pub(crate) mod tests {
             p.rec,
             p.mic_row,
             p.audio_row,
+            p.hint_row,
             p.output_row,
             p.status_row,
         ] {
@@ -643,6 +655,11 @@ pub(crate) mod tests {
             );
         }
         assert!(p.save.x + p.save.w < p.rec.x, "side by side");
+        assert!(
+            p.audio_row.y + p.audio_row.h <= p.hint_row.y
+                && p.hint_row.y + p.hint_row.h <= p.output_row.y,
+            "the hint sits between the audio toggles and the output"
+        );
         assert!(!p.replay_toggle.contains(centre(p.chip)));
     }
 
