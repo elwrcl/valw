@@ -180,15 +180,50 @@ fn load_font(path: &Path) -> Option<FontRef<'static>> {
 }
 
 /// The file fontconfig picks for `family`.
-fn fc_match(family: &str) -> Option<PathBuf> {
-    let out = Command::new("fc-match")
-        .args(["-f", "%{file}", family])
+/// The file from fc-match's `%{family}\n%{file}` output, only if `family`
+/// is among the matched families (fontconfig otherwise returns its
+/// closest font).
+fn matched_file(out: &str, family: &str) -> Option<PathBuf> {
+    let (families, file) = out.split_once('\n')?;
+    let file = file.trim();
+    let has = families
+        .split(',')
+        .any(|f| f.trim().eq_ignore_ascii_case(family.trim()));
+    (has && !file.is_empty()).then(|| PathBuf::from(file))
+}
+
+/// `cmd`'s stdout if it succeeds within `limit`; killed otherwise.
+fn output_within(mut cmd: Command, limit: Duration) -> Option<String> {
+    let mut child = cmd
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    let file = String::from_utf8(out.stdout).ok()?;
-    (out.status.success() && !file.trim().is_empty()).then(|| PathBuf::from(file.trim()))
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    Some(out)
+}
+
+/// The file fontconfig has for `family`, or None if it doesn't have it
+/// (or takes longer than half a second).
+fn fc_match(family: &str) -> Option<PathBuf> {
+    let mut cmd = Command::new("fc-match");
+    cmd.args(["-f", "%{family}\n%{file}", family]);
+    matched_file(&output_within(cmd, Duration::from_millis(500))?, family)
 }
 
 static FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
@@ -265,30 +300,9 @@ pub fn from_image(img: &RgbaImage, icon: bool) -> Palette {
 /// `noctalia msg <args>`'s output, or None (not installed, failing, or
 /// slower than a second).
 fn noctalia(args: &[&str]) -> Option<String> {
-    let mut child = Command::new("noctalia")
-        .arg("msg")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let mut out = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-    Some(out.trim().to_string())
+    let mut cmd = Command::new("noctalia");
+    cmd.arg("msg").args(args);
+    output_within(cmd, Duration::from_secs(1)).map(|out| out.trim().to_string())
 }
 
 /// Noctalia's current palette, or the default.
@@ -411,6 +425,39 @@ mod tests {
         assert_eq!(font_family("[shell]\n"), None);
         assert_eq!(font_family("[shell]\nfont_family = \"  \"\n"), None);
         assert_eq!(font_family("not toml ["), None);
+    }
+
+    #[test]
+    fn fc_match_only_the_asked_family() {
+        let found = "Share Tech Mono\n/f/ShareTechMono-Regular.ttf";
+        assert_eq!(
+            matched_file(found, "share tech mono"),
+            Some(PathBuf::from("/f/ShareTechMono-Regular.ttf"))
+        );
+        let several = "JetBrainsMono Nerd Font,JetBrainsMono NF\n/f/JBM.ttf";
+        assert_eq!(
+            matched_file(several, "JetBrainsMono NF"),
+            Some(PathBuf::from("/f/JBM.ttf"))
+        );
+        // fontconfig's closest match for a missing family isn't used.
+        assert_eq!(matched_file(several, "Share Tech Mono"), None);
+        assert_eq!(matched_file("Share Tech Mono\n", "Share Tech Mono"), None);
+        assert_eq!(matched_file("", "Share Tech Mono"), None);
+    }
+
+    #[test]
+    fn slow_commands_time_out() {
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let start = Instant::now();
+        assert_eq!(output_within(slow, Duration::from_millis(100)), None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let mut quick = Command::new("echo");
+        quick.arg("hi");
+        assert_eq!(
+            output_within(quick, Duration::from_secs(2)).as_deref(),
+            Some("hi\n")
+        );
     }
 
     #[test]
