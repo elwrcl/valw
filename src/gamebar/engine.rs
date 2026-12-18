@@ -613,6 +613,16 @@ impl Driver {
             .map_err(|_| GONE.to_string())?;
         answer.recv().map_err(|_| GONE.to_string())?
     }
+
+    /// The status right now, after every command sent before.
+    pub fn status(&self) -> Result<Status, String> {
+        const GONE: &str = "the recording engine stopped";
+        let (reply, answer) = mpsc::channel();
+        self.tx
+            .send(Msg::Status(reply))
+            .map_err(|_| GONE.to_string())?;
+        answer.recv().map_err(|_| GONE.to_string())
+    }
 }
 
 impl Drop for Driver {
@@ -644,6 +654,7 @@ fn niri_output() -> Option<String> {
 
 enum Msg {
     Cmd(Cmd, Sender<Result<(), String>>),
+    Status(Sender<Status>),
     /// From a child's ipc thread, tagged with the child's generation.
     Child(u64, Event),
     Quit,
@@ -713,6 +724,9 @@ impl Worker {
                 Ok(Msg::Child(generation, ev)) if generation == self.generation => {
                     self.child_event(ev);
                 }
+                Ok(Msg::Status(reply)) => {
+                    let _ = reply.send(self.core.status());
+                }
                 Ok(Msg::Child(..)) | Err(RecvTimeoutError::Timeout) => {}
                 Ok(Msg::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -753,6 +767,9 @@ impl Worker {
                 }
                 Ok(Msg::Cmd(_, reply)) => {
                     let _ = reply.send(Err("the recording engine is stopping".into()));
+                }
+                Ok(Msg::Status(reply)) => {
+                    let _ = reply.send(self.core.status());
                 }
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,

@@ -5,6 +5,8 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 
+// The RECENT CLIPS card (Task 7) is the first user.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
     pub game: String,
@@ -59,6 +61,8 @@ pub fn tmp_dir(root: &Path) -> PathBuf {
 }
 
 /// Newest `n` clips: `*.mp4` one level below `root`, skipping `.tmp`.
+// The RECENT CLIPS card (Task 7) is the first user.
+#[allow(dead_code)]
 pub fn recent(root: &Path, n: usize) -> Vec<Clip> {
     let mut clips = Vec::new();
     let Ok(games) = std::fs::read_dir(root) else {

@@ -7,8 +7,6 @@ mod doctor;
 mod editor;
 mod error;
 mod frame;
-// Nothing calls into it until the daemon lands; drop the allow then.
-#[allow(dead_code)]
 mod gamebar;
 mod host;
 mod ipc;
@@ -99,6 +97,22 @@ enum Command {
         #[arg(long, value_name = "MODE", num_args = 0..=1)]
         run: Option<Option<toolbar::state::Mode>>,
     },
+    /// The game bar: replay buffer and recording. Without a subcommand or
+    /// flag it runs the daemon (keep it running; copland starts it).
+    #[command(args_conflicts_with_subcommands = true)]
+    Gamebar {
+        #[command(subcommand)]
+        action: Option<GamebarAction>,
+        /// Print the state as one line of JSON.
+        #[arg(long, conflicts_with_all = ["watch", "set"])]
+        state: bool,
+        /// Print the state as JSON now and on every change, until the daemon stops.
+        #[arg(long, conflicts_with = "set")]
+        watch: bool,
+        /// Change settings: replay, replay_seconds, mic or game_audio.
+        #[arg(long, value_name = "KEY=VALUE", num_args = 1..)]
+        set: Vec<String>,
+    },
     /// The paint shader behind niri's overview (keep it running; see the README).
     Backdrop,
     /// Report what the compositor and system support.
@@ -118,6 +132,31 @@ enum Command {
     /// Internal: serve a PNG from stdin as the clipboard (the editor's copy).
     #[command(name = "__clipboard", hide = true)]
     Clipboard,
+}
+
+#[derive(Subcommand)]
+enum GamebarAction {
+    /// Open or close the panel (Alt+Z).
+    Toggle,
+    /// Start or stop a recording (Alt+F9).
+    Record,
+    /// Save the replay (Alt+F10); default: the replay length setting.
+    Save {
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        seconds: Option<u32>,
+    },
+    /// Turn the replay buffer on or off.
+    Replay {
+        #[arg(value_enum)]
+        switch: Switch,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
+    Toggle,
 }
 
 #[derive(Args)]
@@ -228,6 +267,13 @@ fn keeps_no_log(command: &Command) -> bool {
     match command {
         Command::CheckConfig { .. } => true,
         Command::Toolbar { state, set, .. } => *state || !set.is_empty(),
+        // Clients run on every key press and from the bar; only the daemon logs.
+        Command::Gamebar {
+            action,
+            state,
+            watch,
+            set,
+        } => action.is_some() || *state || *watch || !set.is_empty(),
         _ => false,
     }
 }
@@ -235,6 +281,12 @@ fn keeps_no_log(command: &Command) -> bool {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Doctor => doctor::run(),
+        Command::Gamebar {
+            action,
+            state,
+            watch,
+            set,
+        } => gamebar_command(action, state, watch, set),
         Command::Backdrop => backdrop::run(config::load(&config::default_path())?.theme.style),
         Command::PreviewHost => host::run(),
         Command::Screen { all, common } => capture(Mode::Screen { all }, common),
@@ -274,6 +326,51 @@ fn run(cli: Cli) -> Result<()> {
             output::serve_clipboard(png)
         }
     }
+}
+
+fn gamebar_command(
+    action: Option<GamebarAction>,
+    state: bool,
+    watch: bool,
+    set: Vec<String>,
+) -> Result<()> {
+    use gamebar::proto::Request;
+    use std::io::Write;
+
+    if watch {
+        let mut out = std::io::stdout().lock();
+        return gamebar::daemon::watch(|status| {
+            let line = serde_json::to_string(&status).expect("status always serializes");
+            writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
+        });
+    }
+    let request = if state {
+        Request::State
+    } else if !set.is_empty() {
+        Request::Set { pairs: set }
+    } else {
+        match action {
+            None => return gamebar::daemon::run_daemon(),
+            Some(GamebarAction::Toggle) => Request::Toggle,
+            Some(GamebarAction::Record) => Request::Record,
+            Some(GamebarAction::Save { seconds }) => Request::Save { seconds },
+            Some(GamebarAction::Replay { switch }) => Request::Replay {
+                on: match switch {
+                    Switch::On => Some(true),
+                    Switch::Off => Some(false),
+                    Switch::Toggle => None,
+                },
+            },
+        }
+    };
+    let status = gamebar::daemon::check(gamebar::daemon::client(&request)?)?;
+    if state {
+        println!(
+            "{}",
+            serde_json::to_string(&status).expect("status always serializes")
+        );
+    }
+    Ok(())
 }
 
 fn capture(mode: Mode, common: Common) -> Result<()> {
@@ -505,6 +602,54 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn gamebar_cli() {
+        for ok in [
+            &["gamebar"][..],
+            &["gamebar", "toggle"],
+            &["gamebar", "record"],
+            &["gamebar", "save"],
+            &["gamebar", "save", "60"],
+            &["gamebar", "replay", "on"],
+            &["gamebar", "replay", "off"],
+            &["gamebar", "replay", "toggle"],
+            &["gamebar", "--state"],
+            &["gamebar", "--watch"],
+            &["gamebar", "--set", "mic=true", "replay_seconds=60"],
+            &["gamebar", "--set", "mic=true", "--set", "game_audio=false"],
+        ] {
+            assert!(parses(ok), "{ok:?}");
+        }
+        for bad in [
+            &["gamebar", "save", "0"][..],
+            &["gamebar", "save", "-5"],
+            &["gamebar", "replay"],
+            &["gamebar", "replay", "maybe"],
+            &["gamebar", "--state", "--watch"],
+            &["gamebar", "--state", "--set", "mic=true"],
+            &["gamebar", "--watch", "--set", "mic=true"],
+            &["gamebar", "--set"],
+            &["gamebar", "--state", "toggle"],
+            &["gamebar", "--watch", "record"],
+            &["gamebar", "fly"],
+        ] {
+            assert!(!parses(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn gamebar_clients_keep_no_log() {
+        let cmd = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("valw").chain(args.iter().copied()))
+                .unwrap()
+                .command
+        };
+        assert!(!keeps_no_log(&cmd(&["gamebar"])));
+        assert!(keeps_no_log(&cmd(&["gamebar", "--watch"])));
+        assert!(keeps_no_log(&cmd(&["gamebar", "save"])));
+        assert!(keeps_no_log(&cmd(&["gamebar", "--set", "mic=true"])));
     }
 
     #[test]

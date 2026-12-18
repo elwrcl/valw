@@ -105,6 +105,7 @@ struct Quirks {
     stop_without_reply: bool,
 }
 
+/// Speaks gsr's `-ipc` protocol until `stop` or a `stop` request.
 fn serve(args: &[String], stop: &AtomicBool, quirks: Quirks) -> i32 {
     let die_after = quirks.die_after;
     let o = parse(args);
@@ -180,11 +181,6 @@ fn serve(args: &[String], stop: &AtomicBool, quirks: Quirks) -> i32 {
     }
     let _ = std::fs::remove_file(&o.socket);
     code
-}
-
-/// Speaks gsr's `-ipc` protocol until `stop` or a `stop` request.
-pub fn run(args: Vec<String>, stop: Arc<AtomicBool>) -> i32 {
-    serve(&args, &stop, Quirks::default())
 }
 
 #[derive(Default)]
