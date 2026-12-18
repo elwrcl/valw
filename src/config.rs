@@ -15,6 +15,7 @@ pub struct Config {
     pub editor: Editor,
     pub sound: Sound,
     pub theme: Theme,
+    pub gamebar: Gamebar,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -54,6 +55,68 @@ impl Default for Zoom {
             flashlight_radius: 180.0,
         }
     }
+}
+
+/// `[gamebar]`: static recorder settings (the runtime toggles live in the
+/// gamebar state file).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Gamebar {
+    pub clip_dir: String,
+    pub fps: u32,
+    pub codec: Codec,
+    pub quality: Quality,
+    pub replay_storage: Storage,
+    pub cursor: bool,
+}
+
+impl Default for Gamebar {
+    fn default() -> Self {
+        Self {
+            clip_dir: "~/Videos/valw".into(),
+            fps: 60,
+            codec: Codec::H264,
+            quality: Quality::High,
+            replay_storage: Storage::Ram,
+            cursor: false,
+        }
+    }
+}
+
+impl Gamebar {
+    /// The clip directory with `~` and `$HOME` expanded.
+    #[allow(dead_code)] // used once the daemon lands
+    pub fn clip_dir(&self) -> PathBuf {
+        expand_home(&self.clip_dir, &home())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    Medium,
+    #[default]
+    High,
+    VeryHigh,
+    Ultra,
+}
+
+/// Where the replay buffer lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Storage {
+    #[default]
+    Ram,
+    Disk,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -404,5 +467,20 @@ mod tests {
         assert_eq!(expand_home("~", home), Path::new("/home/u"));
         assert_eq!(expand_home("/srv/shots", home), Path::new("/srv/shots"));
         assert_eq!(expand_home("~other/x", home), Path::new("~other/x"));
+    }
+
+    #[test]
+    fn gamebar_defaults() {
+        let (config, _) = parse("").unwrap();
+        assert_eq!(config.gamebar.clip_dir, "~/Videos/valw");
+        assert_eq!(config.gamebar.fps, 60);
+        assert_eq!(config.gamebar.codec, Codec::H264);
+        assert_eq!(config.gamebar.replay_storage, Storage::Ram);
+    }
+
+    #[test]
+    fn gamebar_unknown_key_reported() {
+        let (_, unknown) = parse("[gamebar]\nfoo = 1").unwrap();
+        assert_eq!(unknown, ["gamebar.foo"]);
     }
 }

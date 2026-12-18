@@ -7,6 +7,9 @@ mod doctor;
 mod editor;
 mod error;
 mod frame;
+// Nothing calls into it until the daemon lands; drop the allow then.
+#[allow(dead_code)]
+mod gamebar;
 mod host;
 mod ipc;
 mod lock;
