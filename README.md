@@ -41,6 +41,9 @@ binds {
     Mod+Shift+W     { spawn "valw" "window"; }
     Mod+Shift+Z     { spawn "valw" "zoom"; }
     Mod+Shift+T     { spawn "valw" "toolbar"; }
+    Alt+Z           { spawn "valw" "gamebar" "toggle"; }
+    Alt+F9          { spawn "valw" "gamebar" "record"; }
+    Alt+F10         { spawn "valw" "gamebar" "save"; }
 }
 ```
 
@@ -55,11 +58,54 @@ binds {
 | `valw toolbar` | Pick a mode from a floating bar, with a timer and options; `--state`, `--set KEY=VALUE` and `--run [MODE]` drive it without the bar (the Noctalia plugin uses them) |
 | `valw edit FILE` | The markup editor (clicking a preview opens it) |
 | `valw backdrop` | Keep running: the liquid-paint background behind niri's overview (below) |
+| `valw gamebar` | Keep running: the gamebar daemon (replay buffer, recording, overlay panel); see [gamebar](#gamebar). Clients: `toggle`, `record`, `save [SECONDS]`, `replay on\|off\|toggle`, `--state`, `--watch`, `--set KEY=VALUE` |
 | `valw doctor` | What the compositor and system support |
 
 Capture commands take `--clipboard-only`, `-o PATH` (`-` for stdout),
 `--delay SECS`, `--cursor` and `--no-preview`.
 
+## gamebar
+
+A Game-Bar-style overlay whose first module records with
+[gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/)
+(6.x; `valw doctor` checks it). Start the daemon once per session
+(`spawn-at-startup "valw" "gamebar"` in niri); the commands above talk to it
+and fail with "valw gamebar is not running" when it is off.
+
+- **Keys:** `Alt+Z` opens/closes the panel, `Alt+F9` starts/stops a
+  recording, `Alt+F10` saves the last 30 s of the replay buffer. The last two
+  never open the panel. Bind them with `repeat=false` in niri so holding a
+  key does not flicker the panel.
+- **Replay and recording** can run together. While a recording runs, replay
+  on/off, its length (10, 30, 60, 120, 300 s) and the audio toggles are
+  locked. Replay on/off, length, `MIC` and `GAME AUDIO` are remembered in
+  `$XDG_STATE_HOME/valw/gamebar.toml` and replay restarts with the daemon.
+- **Clips** land in `<clip_dir>/<Game>/<YYYY-MM-DD_HH-MM-SS>.mp4`, where
+  `<Game>` is the focused window's title at save time (at start for a
+  recording), falling back to its app id, then `Desktop`. gsr writes into
+  `<clip_dir>/.tmp/` first, then valw moves the file.
+- **Sounds:** a rising tone before a recording, a falling one after, a click
+  when a clip is saved (they follow `[sound] enabled`).
+- **The panel shows up in what is being recorded.** Capture is KMS of the
+  focused output, so a clip saved from the panel, a recording stopped from it
+  and a replay saved soon after closing it can contain the panel. Use
+  `Alt+F9`/`Alt+F10` in-game.
+- **Noctalia:** with `programs.valw.noctalia.enable`, the plugin adds a
+  `gamebar` bar widget (green while replay runs, red while recording; left
+  click toggles the panel, right click saves) and a `replay` tile. Setup:
+  disable Noctalia's own `noctalia/screen_recorder` plugin (two recorders
+  would fight over the GPU) and add the `elars/valw:gamebar` widget to the
+  bar.
+
+```toml
+[gamebar]
+clip_dir = "~/Videos/valw"
+fps = 60
+codec = "h264"          # Intel HD 4000: h264 only
+quality = "high"
+replay_storage = "ram"
+cursor = false
+```
 
 ## configuration
 
@@ -93,6 +139,10 @@ style = "paint"   # or "nier": Noctalia-coloured NieR background
 enabled = true
 volume = 0.9
 combo_reset_secs = 5
+
+[gamebar]   # see "gamebar" above
+fps = 60
+codec = "h264"
 ```
 
 logs are in `~/.local/state/valw/logs/`.

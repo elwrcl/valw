@@ -60,6 +60,7 @@
               settings = {
                 preview.timeout_secs = 3;
                 sound.volume = 0.4;
+                gamebar.fps = 30;
               };
             };
             noctalia = homeModule { noctalia.enable = true; };
@@ -73,6 +74,7 @@
           pkgs.runCommand "valw-home-module" { } ''
             grep -qx 'timeout_secs = 3' ${set.xdg.configFile."valw/config.toml".source}
             grep -qx 'volume = 0.4' ${set.xdg.configFile."valw/config.toml".source}
+            grep -qx 'fps = 30' ${set.xdg.configFile."valw/config.toml".source}
             # Quiet, and no home directory needed.
             HOME=/nonexistent ${valw}/bin/valw __check-config ${
               set.xdg.configFile."valw/config.toml".source
@@ -106,7 +108,7 @@
             ''
               dir=${valw}/share/valw/noctalia-plugin
               grep -qx 'id = "elars/valw"' $dir/plugin.toml
-              test "$(grep -c '^entry = ' $dir/plugin.toml)" -eq 3
+              test "$(grep -c '^entry = ' $dir/plugin.toml)" -eq 5
               for entry in $(sed -n 's/^entry = "\(.*\)"$/\1/p' $dir/plugin.toml); do
                 test -f $dir/$entry
               done
