@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use smithay_client_toolkit::reexports::calloop::{
-    self, EventLoop, EventSource, Interest, LoopHandle, Mode, Poll, PostAction, Readiness,
-    RegistrationToken, Token, TokenFactory,
+    self, EventLoop, EventSource, Interest, LoopHandle, LoopSignal, Mode, Poll, PostAction,
+    Readiness, RegistrationToken, Token, TokenFactory,
     channel::{self, Channel, Event as ChannelEvent},
     generic::Generic,
     timer::{TimeoutAction, Timer},
@@ -53,8 +53,9 @@ pub struct Opts {
     pub deps: Option<Deps>,
     /// Quit on SIGTERM/SIGINT/SIGHUP (the real daemon; not in tests).
     pub signals: bool,
-    /// How to reach the compositor for the panel; `None` (tests): `toggle`
-    /// only flips the `panel` flag.
+    /// How to reach the compositor. The daemon connects at start (and
+    /// fails without one) and stops when the compositor goes away. `None`
+    /// (tests): headless, `toggle` only flips the `panel` flag.
     pub wayland: Option<fn() -> Result<Wayland>>,
 }
 
@@ -83,9 +84,12 @@ struct Daemon {
     status: Status,
     /// The panel is shown (or opening); false while it dissolves away.
     panel_open: bool,
-    connect: Option<fn() -> Result<Wayland>>,
-    /// The compositor connection, made on the first open and kept.
+    /// No compositor (tests).
+    headless: bool,
+    /// The compositor connection, made at start; `None` once it is gone.
     wl: Option<Wl>,
+    /// Stops the loop.
+    stop: LoopSignal,
     clip_root: PathBuf,
     watchers: Vec<(u64, UnixStream)>,
     /// The last line the watchers got.
@@ -103,6 +107,20 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    let mut event_loop: EventLoop<'static, Daemon> =
+        EventLoop::try_new().context("could not create the event loop")?;
+    let handle = event_loop.handle();
+    let signal = event_loop.get_signal();
+    let fail = |e: &dyn std::fmt::Display| anyhow!("could not set up the gamebar loop: {e}");
+
+    // First, so nothing starts recording without a compositor.
+    let wl = match opts.wayland {
+        Some(connect) => {
+            Some(Wl::connect(connect, &handle).context("could not connect to the compositor")?)
+        }
+        None => None,
+    };
+
     let socket = proto::socket_in(&opts.runtime);
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)
@@ -113,12 +131,6 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("could not listen on {}", socket.display()))?;
     listener.set_nonblocking(true)?;
-
-    let mut event_loop: EventLoop<'static, Daemon> =
-        EventLoop::try_new().context("could not create the event loop")?;
-    let handle = event_loop.handle();
-    let signal = event_loop.get_signal();
-    let fail = |e: &dyn std::fmt::Display| anyhow!("could not set up the gamebar loop: {e}");
 
     let clip_root = opts.cfg.clip_dir();
     let (status_tx, status_rx) = channel::channel::<Status>();
@@ -134,8 +146,9 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
         driver,
         status,
         panel_open: false,
-        connect: opts.wayland,
-        wl: None,
+        headless: wl.is_none(),
+        wl,
+        stop: signal.clone(),
         clip_root,
         watchers: Vec::new(),
         sent: None,
@@ -198,8 +211,14 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
     let _ = std::fs::remove_file(&socket);
     // The panel goes first, not after a running recording has finished.
     daemon.drop_wl();
-    // Closes every client (watchers see the end), then lets the engine
-    // finish a running recording.
+    // Watchers see the end now, not after the engine has finished a
+    // running recording: their streams are shared with the loop's
+    // sources, so closing one copy alone would not end them.
+    for (_, stream) in daemon.watchers.drain(..) {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    // Closes the other clients, then lets the engine finish a running
+    // recording.
     drop(event_loop);
     drop(daemon);
     tracing::info!("gamebar done");
@@ -307,7 +326,7 @@ impl Daemon {
 
     /// Opens the panel, closes it, or turns a closing one around.
     fn toggle(&mut self) -> Result<(), String> {
-        if self.connect.is_none() {
+        if self.headless {
             self.panel_open = !self.panel_open;
             return Ok(());
         }
@@ -328,13 +347,14 @@ impl Daemon {
     }
 
     fn open_panel(&mut self) -> Result<()> {
-        if self.wl.is_none() {
-            let connect = self.connect.context("no Wayland in this daemon")?;
-            self.wl = Some(Wl::connect(connect, &self.handle)?);
-        }
         let status = StatusJson::new(&self.status, true, Instant::now());
         let saved = self.status.settings.cards.clone();
-        let wl = self.wl.as_mut().expect("connected above");
+        let wl = self.wl.as_mut().context("the compositor is gone")?;
+        // EGL only once the panel is first wanted.
+        let gles = match &wl.gles {
+            Some(gles) => gles.clone(),
+            None => wl.gles.insert(Gles::open(&wl.conn)?).clone(),
+        };
         let name = crate::niri::focused_output().unwrap_or_else(|e| {
             tracing::warn!("could not ask niri for the focused output: {e:#}");
             None
@@ -352,7 +372,7 @@ impl Daemon {
             status,
             saved,
             &self.clip_root,
-            wl.gles.clone(),
+            gles,
         )?;
         tracing::info!("gamebar panel open on {}", output.geom.name);
         Ok(())
@@ -370,7 +390,7 @@ impl Daemon {
     /// saves the cards the user moved or toggled.
     fn sync_open(&mut self) {
         let open = self.panel().is_some_and(|p| !p.closing());
-        if self.connect.is_none() || open == self.panel_open {
+        if self.headless || open == self.panel_open {
             return;
         }
         self.panel_open = open;
@@ -396,11 +416,15 @@ impl Daemon {
     }
 
     /// After every loop iteration: runs what panel input asked for, notices
-    /// a close, drops a finished panel or a dead connection.
+    /// a close, drops a finished panel. A lost compositor stops the daemon
+    /// like SIGTERM does (a running recording is finished), so it never
+    /// outlives its session.
     fn sync_panel(&mut self) {
         if self.wl.as_ref().is_some_and(|wl| wl.failed.get()) {
-            tracing::warn!("lost the Wayland connection; the panel is gone");
+            tracing::warn!("lost the compositor; gamebar stopping");
             self.drop_wl();
+            self.stop.stop();
+            return;
         }
         let actions = self
             .panel()
@@ -508,11 +532,12 @@ impl Daemon {
 struct Wl {
     // Dropped first: the panel goes before EGL and the connection.
     state: State,
-    gles: Rc<Gles>,
+    /// Opened with the first panel.
+    gles: Option<Rc<Gles>>,
     conn: Connection,
     qh: QueueHandle<State>,
     token: RegistrationToken,
-    /// The connection broke; the daemon drops it and reconnects next time.
+    /// The connection broke (the compositor is gone); the daemon stops.
     failed: Rc<Cell<bool>>,
 }
 
@@ -524,7 +549,6 @@ impl Wl {
         let Wayland {
             conn, queue, state, ..
         } = connect()?;
-        let gles = Gles::open(&conn)?;
         let qh = queue.handle();
         let failed = Rc::new(Cell::new(false));
         let source = Guarded {
@@ -539,7 +563,7 @@ impl Wl {
             .map_err(|e| anyhow!("could not watch the Wayland socket: {e}"))?;
         Ok(Wl {
             state,
-            gles,
+            gles: None,
             conn,
             qh,
             token,
@@ -548,8 +572,9 @@ impl Wl {
     }
 }
 
-/// A Wayland source whose errors (the compositor went away) don't end the
-/// daemon's loop: it goes quiet and sets `failed` instead.
+/// A Wayland source whose errors (the compositor went away) don't fail the
+/// daemon's loop: it goes quiet and sets `failed`, and the daemon then
+/// stops in order.
 struct Guarded {
     inner: WaylandSource<State>,
     failed: Rc<Cell<bool>>,
@@ -772,6 +797,10 @@ mod tests {
     fn start(dir: tempfile::TempDir) -> Rig {
         std::fs::create_dir_all(dir.path().join("run")).unwrap();
         let o = opts(dir.path());
+        start_with(dir, o)
+    }
+
+    fn start_with(dir: tempfile::TempDir, o: Opts) -> Rig {
         let (quit, rx) = channel::channel();
         let thread = std::thread::spawn(move || run_daemon_with(o, rx));
         let rig = Rig {
@@ -880,12 +909,26 @@ mod tests {
     }
 
     #[test]
-    fn toggle_without_compositor_fails_but_daemon_lives() {
+    fn no_compositor_no_daemon() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("run")).unwrap();
+        let mut st = state::defaults();
+        st.replay = true;
+        state::save(&dir.path().join("state/gamebar.toml"), &st).unwrap();
         let mut o = opts(dir.path());
+        let launcher = ThreadLauncher::default();
+        let launched = launcher.launched.clone();
+        o.deps.as_mut().unwrap().launcher = Box::new(launcher);
         o.wayland = Some(|| anyhow::bail!("no compositor here"));
+        let (_quit, rx) = channel::channel();
+        let err = format!("{:#}", run_daemon_with(o, rx).unwrap_err());
+        assert!(err.contains("no compositor here"), "{err}");
+        assert!(launched.lock().unwrap().is_empty(), "nothing recorded");
+        let socket = proto::socket_in(&dir.path().join("run"));
+        assert!(!socket.exists(), "no socket left");
+        // The lock is free again.
         let (quit, rx) = channel::channel();
+        let o = opts(dir.path());
         let thread = std::thread::spawn(move || run_daemon_with(o, rx));
         let rig = Rig {
             dir,
@@ -897,15 +940,49 @@ mod tests {
             assert!(Instant::now() < deadline, "daemon did not come up");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let reply = rig.ask(Request::Toggle);
-        assert!(!reply.ok);
-        let error = reply.error.unwrap();
-        assert!(error.contains("no compositor here"), "{error}");
-        assert!(!reply.status.unwrap().panel);
-        // Still recording-capable: the engine answers.
-        assert!(rig.ask(Request::State).ok);
-        assert!(rig.ask(Request::Record).ok);
         rig.stop().unwrap();
+    }
+
+    #[test]
+    fn watchers_end_before_a_recording_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("run")).unwrap();
+        let mut o = opts(dir.path());
+        o.deps.as_mut().unwrap().launcher = Box::new(ThreadLauncher {
+            stop_delay: Some(Duration::from_millis(1500)),
+            ..Default::default()
+        });
+        let rig = start_with(dir, o);
+        assert!(rig.ask(Request::Record).ok);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rig.ask(Request::State).status.unwrap().recording {
+            assert!(Instant::now() < deadline, "recording did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let socket = rig.socket();
+        let (tx, lines) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            watch_at(&socket, |s| tx.send(s).is_ok()).unwrap();
+            Instant::now()
+        });
+        lines.recv_timeout(Duration::from_secs(2)).unwrap();
+        let clips = rig.dir.path().join("clips/Game");
+        let t0 = Instant::now();
+        let Rig {
+            dir: _dir,
+            quit,
+            mut thread,
+        } = rig;
+        quit.send(()).unwrap();
+        let ended = watcher.join().unwrap();
+        thread.take().unwrap().join().unwrap().unwrap();
+        let done = Instant::now();
+        assert!(ended - t0 < Duration::from_millis(1000), "watch ended late");
+        assert!(
+            done - t0 >= Duration::from_millis(1400),
+            "stop was not slow"
+        );
+        assert_eq!(std::fs::read_dir(&clips).map_or(0, |d| d.count()), 1);
     }
 
     #[test]

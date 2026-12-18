@@ -105,6 +105,8 @@ struct Quirks {
     stop_without_reply: bool,
     /// `stop` is answered but the fake keeps running.
     ignore_stop: bool,
+    /// Stopping a recording takes this long.
+    stop_delay: Option<Duration>,
 }
 
 /// Speaks gsr's `-ipc` protocol until `stop` or a `stop` request.
@@ -151,6 +153,11 @@ fn serve(args: &[String], stop: &AtomicBool, quirks: Quirks) -> i32 {
                 let raw: Vec<u8> = conns[i].buf.drain(..=pos).collect();
                 let req: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
                 let id = req["id"].as_u64().unwrap_or(0);
+                if let Some(d) = quirks.stop_delay
+                    && matches!(req["name"].as_str(), Some("stop" | "stop-replay-recording"))
+                {
+                    std::thread::sleep(d);
+                }
                 if quirks.stop_without_reply && !o.replay && req["name"] == "stop" {
                     if let Some(file) = &o.out {
                         let _ = std::fs::write(file, b"fake mp4");
@@ -196,6 +203,8 @@ pub struct ThreadLauncher {
     pub stop_without_reply: bool,
     /// `stop` is answered but the fake keeps running.
     pub ignore_stop: bool,
+    /// Stopping a recording takes this long.
+    pub stop_delay: Option<Duration>,
     pub launched: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
@@ -240,6 +249,7 @@ impl Launcher for ThreadLauncher {
             die_after: self.die_after,
             stop_without_reply: self.stop_without_reply,
             ignore_stop: self.ignore_stop,
+            stop_delay: self.stop_delay,
         };
         let (a, s) = (args.to_vec(), stop.clone());
         let handle = std::thread::spawn(move || serve(&a, &s, quirks));
