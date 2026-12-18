@@ -388,13 +388,11 @@ impl Daemon {
         if changes.is_empty() {
             return;
         }
-        // Fresh settings, so a toggle clicked just before isn't undone.
-        let result = self.driver.status().and_then(|s| {
-            let mut next = s.settings;
-            next.cards.extend(changes);
-            self.driver.send(Cmd::Settings(next))
-        });
-        if let Err(e) = result {
+        // The latest notified settings: no blocking on the engine while the
+        // close dissolve starts.
+        let mut next = self.status.settings.clone();
+        next.cards.extend(changes);
+        if let Err(e) = self.driver.send(Cmd::Settings(next)) {
             tracing::warn!("could not save the gamebar cards: {e}");
         }
     }
@@ -414,7 +412,10 @@ impl Daemon {
             match action {
                 Action::Engine(request) => {
                     if let Err(e) = self.run(request) {
-                        tracing::warn!("gamebar panel: {e}");
+                        tracing::info!("gamebar panel: {e}");
+                        if let Some(p) = self.panel() {
+                            p.flash_error(e);
+                        }
                     }
                 }
                 Action::OpenPath(dir) => panel::open_folder(&dir),

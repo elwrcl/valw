@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use smithay_client_toolkit::{
-    compositor::FrameCallbackData,
+    compositor::{FrameCallbackData, Region},
     seat::{
         keyboard::{Keysym, Modifiers},
         pointer::{BTN_LEFT, PointerEvent, PointerEventKind},
@@ -66,6 +66,19 @@ pub const GRID: f32 = 0.12;
 /// The grid's strength at `block`: only while the panel is pixelated.
 pub fn grid(block: f32) -> f32 {
     if block > 1.0 { GRID } else { 0.0 }
+}
+
+/// How long a refused click's error stays on the status line.
+pub const FLASH: Duration = Duration::from_secs(3);
+
+/// The dissolve's block in buffer px: steps scale with the output, but
+/// sharp stays exactly 1 px at any scale.
+pub fn buffer_block(block: f32, scale: f32) -> f32 {
+    if block <= 1.0 {
+        1.0
+    } else {
+        (block * scale).round().max(1.0)
+    }
 }
 
 /// Esc, or Alt+Z (the key that opened it).
@@ -149,6 +162,10 @@ pub struct Ui {
     alt: bool,
     /// The pixmap needs drawing again.
     pub dirty: bool,
+    /// The last frame put on screen (block, dim, grid).
+    drawn: Option<(f32, f32, f32)>,
+    /// A refused click's error and when it came.
+    flash: Option<(String, Instant)>,
 }
 
 impl Ui {
@@ -178,7 +195,46 @@ impl Ui {
             pending: Vec::new(),
             alt: false,
             dirty: true,
+            drawn: None,
+            flash: None,
         }
+    }
+
+    /// Something to draw at `now`: a new pixmap, or another frame than the
+    /// last one (so the sharp end of the dissolve is drawn too).
+    pub fn needs_draw(&self, now: Instant) -> bool {
+        self.dirty || self.drawn != Some(self.anim.frame(now))
+    }
+
+    pub fn mark_drawn(&mut self, frame: (f32, f32, f32)) {
+        self.drawn = Some(frame);
+    }
+
+    /// Shows `error` on the status line for a while.
+    pub fn flash_error(&mut self, error: String, now: Instant) {
+        self.flash = Some((error, now));
+        self.dirty = true;
+    }
+
+    /// Drops a flashed error that has been up long enough.
+    pub fn expire(&mut self, now: Instant) {
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= FLASH)
+        {
+            self.flash = None;
+            self.dirty = true;
+        }
+    }
+
+    /// The status as drawn: with a flashed error on the status line.
+    pub fn shown(&self) -> StatusJson {
+        let mut status = self.status.clone();
+        if let Some((error, _)) = &self.flash {
+            status.error = Some(error.clone());
+        }
+        status
     }
 
     pub fn closing(&self) -> bool {
@@ -201,6 +257,7 @@ impl Ui {
     pub fn set_status(&mut self, status: StatusJson) {
         if status != self.status {
             self.status = status;
+            self.flash = None;
             self.dirty = true;
         }
     }
@@ -301,6 +358,8 @@ pub struct Panel {
     gl: Option<Dissolve>,
     layer: LayerSurface,
     viewport: WpViewport,
+    /// Set as the input region while closing, so clicks reach the game.
+    no_input: Region,
     gles: Rc<Gles>,
     qh: QueueHandle<State>,
     scale: f64,
@@ -312,6 +371,8 @@ pub struct Panel {
     accents: Accents,
     /// A frame callback is on its way; drawing waits for it.
     frame_pending: bool,
+    /// Keyboard and input region are given up (closing).
+    input_released: bool,
     /// The compositor closed the surface or GL failed: drop it now.
     gone: bool,
 }
@@ -367,10 +428,12 @@ impl Panel {
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
         let viewport = viewporter.get_viewport(layer.wl_surface(), qh, ());
+        let no_input = Region::new(&state.compositor).context("could not create a region")?;
         state.gamebar_panel = Some(Panel {
             gl: None,
             layer,
             viewport,
+            no_input,
             gles,
             qh: qh.clone(),
             scale: output.scale,
@@ -380,6 +443,7 @@ impl Panel {
             palette,
             accents,
             frame_pending: false,
+            input_released: false,
             gone: false,
         });
         Ok(())
@@ -418,6 +482,33 @@ impl Panel {
     pub fn set_status(&mut self, status: StatusJson) {
         self.ui.set_status(status);
         self.kick();
+    }
+
+    /// A click the engine refused: its error on the status line.
+    pub fn flash_error(&mut self, error: String) {
+        self.ui.flash_error(error, Instant::now());
+        self.kick();
+    }
+
+    /// Keyboard and pointer go back to the game as soon as the close
+    /// starts (applied with the next commit, the next frame); a reopen
+    /// takes them again.
+    fn sync_input(&mut self) {
+        let closing = self.ui.closing();
+        if closing == self.input_released {
+            return;
+        }
+        self.input_released = closing;
+        let surface = self.layer.wl_surface();
+        if closing {
+            self.layer
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
+            surface.set_input_region(Some(self.no_input.wl_region()));
+        } else {
+            self.layer
+                .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            surface.set_input_region(None);
+        }
     }
 
     pub fn configure(&mut self, layer: &LayerSurface, (w, h): (u32, u32)) {
@@ -469,11 +560,9 @@ impl Panel {
     /// one draw per frame however much input arrives.
     fn kick(&mut self) {
         let now = Instant::now();
-        if self.frame_pending
-            || self.gone
-            || self.gl.is_none()
-            || !(self.ui.dirty || self.ui.anim.running(now))
-        {
+        self.sync_input();
+        self.ui.expire(now);
+        if self.frame_pending || self.gone || self.gl.is_none() || !self.ui.needs_draw(now) {
             return;
         }
         self.draw(now);
@@ -489,7 +578,7 @@ impl Panel {
             let pixmap = draw::panel(
                 &self.ui.board,
                 &refs,
-                &self.ui.status,
+                &self.ui.shown(),
                 px,
                 self.scale as f32,
                 self.palette,
@@ -500,17 +589,19 @@ impl Panel {
             }
             self.ui.dirty = false;
         }
-        let (block, dim, grid) = self.ui.anim.frame(now);
+        let frame = self.ui.anim.frame(now);
+        let (block, dim, grid) = frame;
         let surface = self.layer.wl_surface();
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         self.frame_pending = true;
-        let block = (block * self.scale as f32).round();
+        let block = buffer_block(block, self.scale as f32);
         if let Some(gl) = &self.gl
             && let Err(e) = gl.draw(block, dim, grid)
         {
             tracing::warn!("gamebar panel: {e:#}");
             self.gone = true;
         }
+        self.ui.mark_drawn(frame);
     }
 
     pub fn key(&mut self, key: Keysym) {
@@ -546,6 +637,15 @@ impl Panel {
             }
         }
         self.kick();
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // EGL first, then the viewport, then (field drop) the layer surface;
+        // the daemon opens many panels, so nothing may leak.
+        self.gl = None;
+        self.viewport.destroy();
     }
 }
 
@@ -795,6 +895,63 @@ mod tests {
         let changes = u.take_changes();
         assert_eq!(changes.keys().collect::<Vec<_>>(), ["HDMI-A-1/clips"]);
         assert!(!changes["HDMI-A-1/clips"].shown);
+    }
+
+    #[test]
+    fn sharp_frame_drawn_after_the_dissolve() {
+        let t0 = Instant::now();
+        let mut u = ui(t0);
+        let last = t0 + Duration::from_millis(290);
+        assert!(u.needs_draw(last));
+        u.dirty = false;
+        u.mark_drawn(u.anim.frame(last));
+        assert!(!u.needs_draw(last), "nothing new at the same instant");
+        let after = t0 + Duration::from_millis(310);
+        assert_eq!(u.anim.frame(after), (1.0, MAX_DIM, 0.0));
+        assert!(u.needs_draw(after), "one more draw, sharp");
+        u.mark_drawn(u.anim.frame(after));
+        assert!(!u.needs_draw(after + Duration::from_secs(5)), "then idle");
+        u.set_status(StatusJson {
+            mic: true,
+            ..layout::tests::status()
+        });
+        assert!(u.needs_draw(after + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn buffer_block_sharp_at_any_scale() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            assert_eq!(buffer_block(1.0, scale), 1.0, "scale {scale}");
+        }
+        assert_eq!(buffer_block(3.0, 1.0), 3.0);
+        assert_eq!(buffer_block(24.0, 1.25), 30.0);
+        assert_eq!(buffer_block(3.0, 2.0), 6.0);
+    }
+
+    #[test]
+    fn click_error_flashes_on_the_status_line() {
+        let t0 = Instant::now();
+        let mut u = ui(t0);
+        u.dirty = false;
+        u.flash_error("stop the recording first".into(), t0);
+        assert!(u.dirty);
+        assert_eq!(u.shown().error.as_deref(), Some("stop the recording first"));
+        u.dirty = false;
+        u.expire(t0 + Duration::from_secs(2));
+        assert!(!u.dirty, "still up");
+        assert!(u.shown().error.is_some());
+        let later = t0 + FLASH + Duration::from_millis(10);
+        u.expire(later);
+        assert!(u.dirty, "redrawn without it");
+        assert_eq!(u.shown().error, None);
+
+        // A status change replaces it right away.
+        u.flash_error("still starting".into(), t0);
+        u.set_status(StatusJson {
+            mic: true,
+            ..layout::tests::status()
+        });
+        assert_eq!(u.shown().error, None);
     }
 
     #[test]
