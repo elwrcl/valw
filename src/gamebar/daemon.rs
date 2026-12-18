@@ -5,27 +5,34 @@
 //! `StatusJson` line now and whenever it changes, including once a second
 //! while recording (`recording_secs` ticks), so clients never compute time.
 
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use smithay_client_toolkit::reexports::calloop::{
-    EventLoop, Interest, LoopHandle, Mode, PostAction,
+    self, EventLoop, EventSource, Interest, LoopHandle, Mode, Poll, PostAction, Readiness,
+    RegistrationToken, Token, TokenFactory,
     channel::{self, Channel, Event as ChannelEvent},
     generic::Generic,
     timer::{TimeoutAction, Timer},
 };
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use wayland_client::{Connection, DispatchError, EventQueue, QueueHandle};
 
 use super::engine::{Cmd, Deps, Driver, Status};
+use super::panel::{self, Panel, gl::Gles, layout::Action};
 use super::proto::{self, Reply, Request, StatusJson};
 use super::state;
 use crate::config;
 use crate::lock::Lock;
+use crate::wayland::{State, Wayland};
 
 /// How long a client tries to reach the daemon.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -46,6 +53,9 @@ pub struct Opts {
     pub deps: Option<Deps>,
     /// Quit on SIGTERM/SIGINT/SIGHUP (the real daemon; not in tests).
     pub signals: bool,
+    /// How to reach the compositor for the panel; `None` (tests): `toggle`
+    /// only flips the `panel` flag.
+    pub wayland: Option<fn() -> Result<Wayland>>,
 }
 
 /// `valw gamebar`: runs until killed.
@@ -61,6 +71,7 @@ pub fn run_daemon() -> Result<()> {
             sound: config.sound,
             deps: None,
             signals: true,
+            wayland: Some(Wayland::connect),
         },
         quit,
     )
@@ -70,8 +81,12 @@ struct Daemon {
     driver: Driver,
     /// The latest status the engine sent.
     status: Status,
-    /// Task 8 opens the real panel from this.
+    /// The panel is shown (or opening); false while it dissolves away.
     panel_open: bool,
+    connect: Option<fn() -> Result<Wayland>>,
+    /// The compositor connection, made on the first open and kept.
+    wl: Option<Wl>,
+    clip_root: PathBuf,
     watchers: Vec<(u64, UnixStream)>,
     /// The last line the watchers got.
     sent: Option<StatusJson>,
@@ -105,6 +120,7 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
     let signal = event_loop.get_signal();
     let fail = |e: &dyn std::fmt::Display| anyhow!("could not set up the gamebar loop: {e}");
 
+    let clip_root = opts.cfg.clip_dir();
     let (status_tx, status_rx) = channel::channel::<Status>();
     let notify = move |s: Status| {
         let _ = status_tx.send(s);
@@ -118,6 +134,9 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
         driver,
         status,
         panel_open: false,
+        connect: opts.wayland,
+        wl: None,
+        clip_root,
         watchers: Vec::new(),
         sent: None,
         handle: handle.clone(),
@@ -174,9 +193,11 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
 
     tracing::info!("gamebar listening on {}", socket.display());
     let result = event_loop
-        .run(None, &mut daemon, |_| {})
+        .run(None, &mut daemon, Daemon::sync_panel)
         .context("gamebar event loop failed");
     let _ = std::fs::remove_file(&socket);
+    // The panel goes first, not after a running recording has finished.
+    daemon.drop_wl();
     // Closes every client (watchers see the end), then lets the engine
     // finish a running recording.
     drop(event_loop);
@@ -243,19 +264,9 @@ impl Daemon {
         }
     }
 
+    /// A socket request: runs it, then answers with the status after it.
     fn handle(&mut self, request: Request) -> Reply {
-        let result = match request {
-            Request::Toggle => {
-                self.panel_open = !self.panel_open;
-                Ok(())
-            }
-            Request::Record => self.driver.send(Cmd::Record),
-            Request::Save { seconds } => self.driver.send(Cmd::Save(seconds)),
-            Request::Replay { on } => self.replay(on),
-            Request::Set { pairs } => self.set(&pairs),
-            Request::State | Request::Watch => Ok(()),
-        };
-        self.broadcast();
+        let result = self.run(request);
         // Asked after the command, so the reply already shows its effect.
         let status = self
             .driver
@@ -272,6 +283,157 @@ impl Daemon {
             error,
             status,
         }
+    }
+
+    /// Every request, from the socket or a panel click, goes through here.
+    /// It doesn't wait for the engine's new status (that arrives through
+    /// the notify channel), so a click never stalls the panel.
+    fn run(&mut self, request: Request) -> Result<(), String> {
+        let result = match request {
+            Request::Toggle => self.toggle(),
+            Request::Record => self.driver.send(Cmd::Record),
+            Request::Save { seconds } => self.driver.send(Cmd::Save(seconds)),
+            Request::Replay { on } => self.replay(on),
+            Request::Set { pairs } => self.set(&pairs),
+            Request::State | Request::Watch => Ok(()),
+        };
+        self.broadcast();
+        result
+    }
+
+    fn panel(&mut self) -> Option<&mut Panel> {
+        self.wl.as_mut()?.state.gamebar_panel.as_mut()
+    }
+
+    /// Opens the panel, closes it, or turns a closing one around.
+    fn toggle(&mut self) -> Result<(), String> {
+        if self.connect.is_none() {
+            self.panel_open = !self.panel_open;
+            return Ok(());
+        }
+        // A panel that finished closing is gone, whatever drops it later.
+        if self.panel().is_some_and(|p| p.done(Instant::now())) {
+            self.drop_panel();
+        }
+        match self.panel() {
+            Some(p) if p.closing() => p.reopen(),
+            Some(p) => p.close(),
+            None => self.open_panel().map_err(|e| {
+                tracing::warn!("could not open the gamebar panel: {e:#}");
+                format!("could not open the panel: {e:#}")
+            })?,
+        }
+        self.sync_open();
+        Ok(())
+    }
+
+    fn open_panel(&mut self) -> Result<()> {
+        if self.wl.is_none() {
+            let connect = self.connect.context("no Wayland in this daemon")?;
+            self.wl = Some(Wl::connect(connect, &self.handle)?);
+        }
+        let status = StatusJson::new(&self.status, true, Instant::now());
+        let saved = self.status.settings.cards.clone();
+        let wl = self.wl.as_mut().expect("connected above");
+        let name = crate::niri::focused_output().unwrap_or_else(|e| {
+            tracing::warn!("could not ask niri for the focused output: {e:#}");
+            None
+        });
+        let outputs = wl.state.output_list();
+        let output = name
+            .and_then(|n| outputs.iter().find(|o| o.geom.name == n))
+            .or(outputs.first())
+            .context("there is no output to show the panel on")?
+            .clone();
+        Panel::open(
+            &mut wl.state,
+            &wl.qh,
+            &output,
+            status,
+            saved,
+            &self.clip_root,
+            wl.gles.clone(),
+        )?;
+        tracing::info!("gamebar panel open on {}", output.geom.name);
+        Ok(())
+    }
+
+    fn drop_panel(&mut self) {
+        if let Some(wl) = &mut self.wl
+            && wl.state.gamebar_panel.take().is_some()
+        {
+            let _ = wl.conn.flush();
+        }
+    }
+
+    /// Keeps `panel_open` in step with the panel; when it starts closing,
+    /// saves the cards the user moved or toggled.
+    fn sync_open(&mut self) {
+        let open = self.panel().is_some_and(|p| !p.closing());
+        if self.connect.is_none() || open == self.panel_open {
+            return;
+        }
+        self.panel_open = open;
+        if !open {
+            let changes = self
+                .panel()
+                .map(|p| p.ui.take_changes())
+                .unwrap_or_default();
+            self.save_cards(changes);
+        }
+        self.broadcast();
+    }
+
+    fn save_cards(&mut self, changes: std::collections::BTreeMap<String, state::CardPos>) {
+        if changes.is_empty() {
+            return;
+        }
+        // Fresh settings, so a toggle clicked just before isn't undone.
+        let result = self.driver.status().and_then(|s| {
+            let mut next = s.settings;
+            next.cards.extend(changes);
+            self.driver.send(Cmd::Settings(next))
+        });
+        if let Err(e) = result {
+            tracing::warn!("could not save the gamebar cards: {e}");
+        }
+    }
+
+    /// After every loop iteration: runs what panel input asked for, notices
+    /// a close, drops a finished panel or a dead connection.
+    fn sync_panel(&mut self) {
+        if self.wl.as_ref().is_some_and(|wl| wl.failed.get()) {
+            tracing::warn!("lost the Wayland connection; the panel is gone");
+            self.drop_wl();
+        }
+        let actions = self
+            .panel()
+            .map(|p| p.ui.take_pending())
+            .unwrap_or_default();
+        for action in actions {
+            match action {
+                Action::Engine(request) => {
+                    if let Err(e) = self.run(request) {
+                        tracing::warn!("gamebar panel: {e}");
+                    }
+                }
+                Action::OpenPath(dir) => panel::open_folder(&dir),
+            }
+        }
+        self.sync_open();
+        if self.panel().is_some_and(|p| p.done(Instant::now())) {
+            self.drop_panel();
+            self.sync_open();
+        }
+    }
+
+    fn drop_wl(&mut self) {
+        if let Some(wl) = self.wl.take() {
+            let token = wl.token;
+            drop(wl);
+            self.handle.remove(token);
+        }
+        self.sync_open();
     }
 
     fn replay(&mut self, on: Option<bool>) -> Result<(), String> {
@@ -311,6 +473,9 @@ impl Daemon {
     /// Sends the status to every watcher if it changed since the last line.
     fn broadcast(&mut self) {
         let now = self.current();
+        if let Some(p) = self.panel() {
+            p.set_status(now.clone());
+        }
         if self.sent.as_ref() == Some(&now) {
             return;
         }
@@ -336,6 +501,122 @@ impl Daemon {
                 Duration::from_millis(1000 - ms + 5)
             }
             None => Duration::from_secs(1),
+        }
+    }
+}
+
+/// The daemon's compositor connection, for the panel.
+struct Wl {
+    // Dropped first: the panel goes before EGL and the connection.
+    state: State,
+    gles: Rc<Gles>,
+    conn: Connection,
+    qh: QueueHandle<State>,
+    token: RegistrationToken,
+    /// The connection broke; the daemon drops it and reconnects next time.
+    failed: Rc<Cell<bool>>,
+}
+
+impl Wl {
+    fn connect(
+        connect: fn() -> Result<Wayland>,
+        handle: &LoopHandle<'static, Daemon>,
+    ) -> Result<Wl> {
+        let Wayland {
+            conn, queue, state, ..
+        } = connect()?;
+        let gles = Gles::open(&conn)?;
+        let qh = queue.handle();
+        let failed = Rc::new(Cell::new(false));
+        let source = Guarded {
+            inner: WaylandSource::new(conn.clone(), queue),
+            failed: failed.clone(),
+        };
+        let token = handle
+            .insert_source(source, |_, queue, d: &mut Daemon| match &mut d.wl {
+                Some(wl) => queue.dispatch_pending(&mut wl.state),
+                None => Ok(0),
+            })
+            .map_err(|e| anyhow!("could not watch the Wayland socket: {e}"))?;
+        Ok(Wl {
+            state,
+            gles,
+            conn,
+            qh,
+            token,
+            failed,
+        })
+    }
+}
+
+/// A Wayland source whose errors (the compositor went away) don't end the
+/// daemon's loop: it goes quiet and sets `failed` instead.
+struct Guarded {
+    inner: WaylandSource<State>,
+    failed: Rc<Cell<bool>>,
+}
+
+impl Guarded {
+    fn fail(&self, e: impl std::fmt::Display) {
+        if !self.failed.replace(true) {
+            tracing::warn!("Wayland connection failed: {e}");
+        }
+    }
+}
+
+impl EventSource for Guarded {
+    type Event = ();
+    type Metadata = EventQueue<State>;
+    type Ret = Result<usize, DispatchError>;
+    type Error = calloop::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        callback: F,
+    ) -> Result<PostAction, Self::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        if self.failed.get() {
+            return Ok(PostAction::Disable);
+        }
+        self.inner
+            .process_events(readiness, token, callback)
+            .or_else(|e| {
+                self.fail(e);
+                Ok(PostAction::Disable)
+            })
+    }
+
+    fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.inner.register(poll, factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.inner.reregister(poll, factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.inner.unregister(poll)
+    }
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        if self.failed.get() {
+            return Ok(None);
+        }
+        self.inner.before_sleep().or_else(|e| {
+            self.fail(e);
+            Ok(None)
+        })
+    }
+
+    fn before_handle_events(&mut self, events: calloop::EventIterator<'_>) {
+        if !self.failed.get() {
+            self.inner.before_handle_events(events);
         }
     }
 }
@@ -485,6 +766,7 @@ mod tests {
                 socket: dir.join("run/valw/gsr.sock"),
             }),
             signals: false,
+            wayland: None,
         }
     }
 
@@ -595,6 +877,35 @@ mod tests {
         assert!(rig.ask(Request::Toggle).status.unwrap().panel);
         assert!(rig.ask(Request::State).status.unwrap().panel);
         assert!(!rig.ask(Request::Toggle).status.unwrap().panel);
+        rig.stop().unwrap();
+    }
+
+    #[test]
+    fn toggle_without_compositor_fails_but_daemon_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("run")).unwrap();
+        let mut o = opts(dir.path());
+        o.wayland = Some(|| anyhow::bail!("no compositor here"));
+        let (quit, rx) = channel::channel();
+        let thread = std::thread::spawn(move || run_daemon_with(o, rx));
+        let rig = Rig {
+            dir,
+            quit,
+            thread: Some(thread),
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client_at(&rig.socket(), &Request::State).is_err() {
+            assert!(Instant::now() < deadline, "daemon did not come up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reply = rig.ask(Request::Toggle);
+        assert!(!reply.ok);
+        let error = reply.error.unwrap();
+        assert!(error.contains("no compositor here"), "{error}");
+        assert!(!reply.status.unwrap().panel);
+        // Still recording-capable: the engine answers.
+        assert!(rig.ask(Request::State).ok);
+        assert!(rig.ask(Request::Record).ok);
         rig.stop().unwrap();
     }
 

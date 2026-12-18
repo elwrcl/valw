@@ -157,8 +157,6 @@ pub fn accents_from_noctalia_file(text: &str, mode: &str) -> Accents {
 }
 
 /// Noctalia's current accents, or the defaults.
-// The gamebar panel (Task 8) is the first user.
-#[allow(dead_code)]
 pub fn accents() -> Accents {
     noctalia_file()
         .map(|(text, mode)| accents_from_noctalia_file(&text, &mode))

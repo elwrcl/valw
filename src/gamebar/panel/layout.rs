@@ -31,7 +31,6 @@ const CLIPS_SHOWN: usize = 5;
 pub enum Action {
     Engine(Request),
     OpenPath(PathBuf),
-    Close,
 }
 
 /// One card of the panel.
@@ -123,6 +122,11 @@ impl Board {
             })
             .collect();
         Board { strip, cards, size }
+    }
+
+    /// The output size it was laid out for, in logical px.
+    pub fn size(&self) -> (f32, f32) {
+        self.size
     }
 
     pub fn hit(&self, p: (f32, f32)) -> Hit {
