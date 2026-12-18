@@ -103,6 +103,8 @@ struct Quirks {
     die_after: Option<Duration>,
     /// A plain `stop` writes the file and exits without replying.
     stop_without_reply: bool,
+    /// `stop` is answered but the fake keeps running.
+    ignore_stop: bool,
 }
 
 /// Speaks gsr's `-ipc` protocol until `stop` or a `stop` request.
@@ -155,10 +157,13 @@ fn serve(args: &[String], stop: &AtomicBool, quirks: Quirks) -> i32 {
                     }
                     break 'main;
                 }
-                let (res, exit) = match req["name"].as_str() {
+                let (res, mut exit) = match req["name"].as_str() {
                     Some(name) => handle(&o, name, &mut recording, &mut n),
                     None => (Err("invalid request".into()), false),
                 };
+                if quirks.ignore_stop && req["name"] == "stop" {
+                    exit = false;
+                }
                 let reply = match res {
                     Ok(data) => json!({"id": id, "result": "ok", "data": data}),
                     Err(msg) => json!({"id": id, "result": "error", "data": msg}),
@@ -189,6 +194,8 @@ pub struct ThreadLauncher {
     pub die_after: Option<Duration>,
     /// A plain `stop` writes the file and exits without replying.
     pub stop_without_reply: bool,
+    /// `stop` is answered but the fake keeps running.
+    pub ignore_stop: bool,
     pub launched: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
@@ -232,6 +239,7 @@ impl Launcher for ThreadLauncher {
         let quirks = Quirks {
             die_after: self.die_after,
             stop_without_reply: self.stop_without_reply,
+            ignore_stop: self.ignore_stop,
         };
         let (a, s) = (args.to_vec(), stop.clone());
         let handle = std::thread::spawn(move || serve(&a, &s, quirks));

@@ -113,15 +113,78 @@ impl Drop for ChildProc {
 impl Launcher for CommandLauncher {
     fn launch(&self, args: &[String]) -> Result<Box<dyn Proc>> {
         let program = std::env::var(PROGRAM_ENV).unwrap_or_else(|_| "gpu-screen-recorder".into());
-        let child = Command::new(&program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("failed to start {program}"))?;
-        Ok(Box::new(ChildProc(child)))
+        spawn(&program, args)
     }
+}
+
+/// Starts `program` so that it gets SIGINT when the spawning thread (the
+/// long-lived engine thread) dies, even without unwinding: a killed daemon
+/// never leaves a recorder capturing on its own.
+fn spawn(program: &str, args: &[String]) -> Result<Box<dyn Proc>> {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: prctl(2) and getppid(2) are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent died before prctl: no signal will come.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::other("valw exited"));
+            }
+            Ok(())
+        });
+    }
+    let child = command
+        .spawn()
+        .with_context(|| format!("failed to start {program}"))?;
+    Ok(Box::new(ChildProc(child)))
+}
+
+/// How long an old recorder found on the socket gets to stop.
+const ORPHAN_GRACE: Duration = Duration::from_secs(3);
+
+/// Makes `socket` free for a new recorder. A dead socket file is removed;
+/// a recorder still answering on it (left by a daemon that was killed) is
+/// asked to stop, and if it doesn't, this fails: two recorders must never
+/// capture at once.
+pub fn clear_socket(socket: &Path) -> Result<()> {
+    if UnixStream::connect(socket).is_err() {
+        match std::fs::remove_file(socket) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("could not remove {}", socket.display()));
+            }
+            _ => return Ok(()),
+        }
+    }
+    tracing::warn!(
+        "an old gpu-screen-recorder answers on {}; stopping it",
+        socket.display()
+    );
+    if let Ok(mut client) = Client::connect(socket, Duration::from_millis(500))
+        && let Err(e) = client.request("stop", None, ORPHAN_GRACE)
+    {
+        tracing::warn!("the old gpu-screen-recorder did not take stop: {e:#}");
+    }
+    let deadline = Instant::now() + ORPHAN_GRACE;
+    while UnixStream::connect(socket).is_ok() {
+        if Instant::now() >= deadline {
+            bail!(
+                "an old gpu-screen-recorder is still running on {}; stop it first",
+                socket.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(socket);
+    Ok(())
 }
 
 /// Line-JSON client for gsr's `-ipc` socket.
@@ -336,6 +399,75 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("-ro"), "{err}");
         proc.kill();
+    }
+
+    fn wait_exit(proc: &mut Box<dyn Proc>, limit: Duration) -> Option<Option<i32>> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(code) = proc.try_wait() {
+                return Some(code);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn clear_socket_removes_a_dead_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gsr.sock");
+        clear_socket(&sock).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists());
+        clear_socket(&sock).unwrap();
+        assert!(!sock.exists());
+    }
+
+    #[test]
+    fn clear_socket_stops_an_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().to_str().unwrap().to_string();
+        let (mut orphan, sock) = launch(dir.path(), &["-r", "30", "-o", &t, "-ro", &t]);
+        Client::connect(&sock, Duration::from_secs(5)).unwrap();
+        clear_socket(&sock).unwrap();
+        assert_eq!(
+            wait_exit(&mut orphan, Duration::from_secs(5)),
+            Some(Some(0))
+        );
+        assert!(UnixStream::connect(&sock).is_err());
+    }
+
+    #[test]
+    fn clear_socket_refuses_a_stubborn_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gsr.sock");
+        let l = ThreadLauncher {
+            ignore_stop: true,
+            ..Default::default()
+        };
+        let a = s(&["-r", "30", "-ipc", sock.to_str().unwrap()]);
+        let mut orphan = l.launch(&a).unwrap();
+        Client::connect(&sock, Duration::from_secs(5)).unwrap();
+        let err = clear_socket(&sock).unwrap_err().to_string();
+        assert!(err.contains("still running"), "{err}");
+        assert_eq!(orphan.try_wait(), None, "left alone");
+        assert!(UnixStream::connect(&sock).is_ok(), "its socket kept");
+        orphan.kill();
+    }
+
+    #[test]
+    fn child_gets_sigint_when_its_thread_dies() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(spawn("sleep", &s(&["30"])).unwrap());
+        })
+        .join()
+        .unwrap();
+        let mut child = rx.recv().unwrap();
+        // Killed by a signal: no exit code.
+        assert_eq!(wait_exit(&mut child, Duration::from_secs(5)), Some(None));
     }
 
     #[test]

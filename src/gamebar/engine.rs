@@ -873,8 +873,8 @@ impl Worker {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         }
-        // A socket left by a killed child would only refuse connections.
-        let _ = std::fs::remove_file(&socket);
+        // A dead socket goes; a recorder still on it is stopped first.
+        gsr::clear_socket(&socket).map_err(|e| format!("{e:#}"))?;
         let settings = self.core.settings();
         let spec = gsr::Spec {
             output: output.clone(),
@@ -1415,7 +1415,15 @@ mod tests {
         launcher: Box<dyn gsr::Launcher>,
         launched: Arc<Mutex<Vec<Vec<String>>>>,
     ) -> Rig {
-        let dir = tempfile::tempdir().unwrap();
+        rig_in(tempfile::tempdir().unwrap(), replay, launcher, launched)
+    }
+
+    fn rig_in(
+        dir: tempfile::TempDir,
+        replay: bool,
+        launcher: Box<dyn gsr::Launcher>,
+        launched: Arc<Mutex<Vec<Vec<String>>>>,
+    ) -> Rig {
         let state_path = dir.path().join("gamebar.toml");
         let mut st = defaults();
         st.replay = replay;
@@ -1489,6 +1497,54 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A recorder left on the rig's socket by an earlier, killed daemon.
+    fn orphan(dir: &Path, stubborn: bool) -> Box<dyn gsr::Proc> {
+        let sock = dir.join("run/gsr.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let l = ThreadLauncher {
+            ignore_stop: stubborn,
+            ..Default::default()
+        };
+        let p = gsr::Launcher::launch(
+            &l,
+            &[
+                "-r".into(),
+                "30".into(),
+                "-ipc".into(),
+                sock.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        gsr::Client::connect(&sock, Duration::from_secs(5)).unwrap();
+        p
+    }
+
+    #[test]
+    fn driver_stops_an_orphan_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = orphan(dir.path(), false);
+        let launcher = ThreadLauncher::default();
+        let launched = launcher.launched.clone();
+        let r = rig_in(dir, true, Box::new(launcher), launched);
+        r.wait("replay up", |s| s.replay);
+        assert!(old.try_wait().is_some(), "the orphan is gone");
+        assert_eq!(r.launched.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn driver_refuses_next_to_a_stubborn_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = orphan(dir.path(), true);
+        let launcher = ThreadLauncher::default();
+        let launched = launcher.launched.clone();
+        let r = rig_in(dir, true, Box::new(launcher), launched);
+        let s = r.wait("an error", |s| s.error.is_some());
+        assert!(s.error.unwrap().contains("still running"));
+        assert!(r.launched.lock().unwrap().is_empty(), "no second recorder");
+        assert_eq!(old.try_wait(), None);
+        old.kill();
     }
 
     #[test]
