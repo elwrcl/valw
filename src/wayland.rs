@@ -34,6 +34,10 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
+use wayland_protocols_wlr::gamma_control::v1::client::{
+    zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+    zwlr_gamma_control_v1::{self, ZwlrGammaControlV1},
+};
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
 use crate::backdrop::Backdrop;
@@ -98,6 +102,21 @@ pub struct State {
     pub gamebar_panel: Option<Panel>,
     /// The preview thumbnails, in the preview host process.
     pub preview: Option<Host>,
+    /// For the gamebar's gamma boost.
+    pub gamma_manager: Option<ZwlrGammaControlManagerV1>,
+    /// Gamma control events since the gamebar daemon last looked.
+    pub gamma_events: Vec<GammaEvent>,
+}
+
+/// What the compositor said about the gamma control.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GammaEvent {
+    /// The ramp size the control takes.
+    Size(u32),
+    /// Another client holds the gamma; the control is dead.
+    Failed,
+    /// An output went away.
+    OutputGone(wl_output::WlOutput),
 }
 
 impl Wayland {
@@ -134,6 +153,8 @@ impl Wayland {
             picker: None,
             gamebar_panel: None,
             preview: None,
+            gamma_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            gamma_events: Vec::new(),
         };
         // Two round trips: one for wl_output, one for the xdg-output details.
         queue
@@ -376,6 +397,9 @@ impl OutputHandler for State {
     ) {
         if let Some(backdrop) = &mut self.backdrop {
             backdrop.remove(&output);
+        }
+        if self.gamma_manager.is_some() {
+            self.gamma_events.push(GammaEvent::OutputGone(output));
         }
     }
 }
@@ -733,6 +757,26 @@ impl ProvidesRegistryState for State {
 delegate_registry!(State);
 smithay_client_toolkit::delegate_dispatch2!(State);
 wayland_client::delegate_noop!(State: ZwlrScreencopyManagerV1);
+wayland_client::delegate_noop!(State: ZwlrGammaControlManagerV1);
+
+impl wayland_client::Dispatch<ZwlrGammaControlV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrGammaControlV1,
+        event: zwlr_gamma_control_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_gamma_control_v1::Event::GammaSize { size } => {
+                state.gamma_events.push(GammaEvent::Size(size));
+            }
+            zwlr_gamma_control_v1::Event::Failed => state.gamma_events.push(GammaEvent::Failed),
+            _ => {}
+        }
+    }
+}
 wayland_client::delegate_noop!(State: WpViewporter);
 wayland_client::delegate_noop!(State: WpViewport);
 wayland_client::delegate_noop!(State: ignore WlBuffer);

@@ -33,7 +33,9 @@ use super::proto::{self, GammaAction, Reply, Request, StatusJson};
 use super::state;
 use crate::config;
 use crate::lock::Lock;
-use crate::wayland::{State, Wayland};
+use crate::wayland::{GammaEvent, State, Wayland};
+use wayland_client::protocol::wl_output::WlOutput;
+use wayland_protocols_wlr::gamma_control::v1::client::zwlr_gamma_control_v1::ZwlrGammaControlV1;
 
 /// How long a client tries to reach the daemon.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -97,6 +99,8 @@ struct Daemon {
     /// The last line the watchers got.
     sent: Option<StatusJson>,
     handle: LoopHandle<'static, Daemon>,
+    /// The gamma boost; off at every start.
+    gamma: gamma::Ctl,
 }
 
 /// The daemon with its parts swapped for tests; stops on a message on `quit`.
@@ -144,7 +148,9 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
         None => Driver::spawn(opts.cfg, opts.sound, opts.state_path, notify),
     };
     let status = driver.status().map_err(|e| anyhow!(e))?;
+    let gamma = gamma::Ctl::new(status.settings.gamma_level);
     let mut daemon = Daemon {
+        gamma,
         driver,
         status,
         panel_open: false,
@@ -429,6 +435,7 @@ impl Daemon {
             self.stop.stop();
             return;
         }
+        self.sync_gamma();
         let actions = self
             .panel()
             .map(|p| p.ui.take_pending())
@@ -479,19 +486,108 @@ impl Daemon {
     }
 
     fn gamma(&mut self, action: GammaAction) -> Result<(), String> {
-        match action {
+        let on = match action {
             GammaAction::Level(tenths) => {
-                let tenths = gamma::format_level(tenths);
-                self.set(&[format!("gamma_level={tenths}")])
+                self.set(&[format!("gamma_level={}", gamma::format_level(tenths))])?;
+                let fx = self.gamma.level(tenths);
+                self.apply_gamma(fx);
+                return Ok(());
             }
-            GammaAction::On | GammaAction::Off | GammaAction::Toggle => {
-                Err(GAMMA_UNAVAILABLE.into())
+            GammaAction::On => true,
+            GammaAction::Off => false,
+            GammaAction::Toggle => !self.gamma.is_on(),
+        };
+        if !on {
+            let fx = self.gamma.off();
+            self.apply_gamma(fx);
+            return Ok(());
+        }
+        let wl = self.wl.as_ref().filter(|wl| wl.state.gamma_manager.is_some());
+        let Some(wl) = wl else {
+            return Err(GAMMA_UNAVAILABLE.into());
+        };
+        let name = crate::niri::focused_output().unwrap_or_else(|e| {
+            tracing::warn!("could not ask niri for the focused output: {e:#}");
+            None
+        });
+        let outputs = wl.state.output_list();
+        let output = name
+            .and_then(|n| outputs.into_iter().find(|o| o.geom.name == n))
+            .or_else(|| wl.state.output_list().into_iter().next())
+            .ok_or("there is no output for the gamma boost")?;
+        let fx = self.gamma.on(output.geom.name);
+        self.apply_gamma(fx);
+        Ok(())
+    }
+
+    /// Carries out what the gamma state asks of the compositor.
+    fn apply_gamma(&mut self, fx: Vec<gamma::GEffect>) {
+        let Some(wl) = &mut self.wl else {
+            return;
+        };
+        for effect in fx {
+            match effect {
+                gamma::GEffect::Acquire(name) => {
+                    let output = wl
+                        .state
+                        .output_list()
+                        .into_iter()
+                        .find(|o| o.geom.name == name);
+                    if let (Some(manager), Some(output)) = (&wl.state.gamma_manager, output) {
+                        let control = manager.get_gamma_control(&output.wl, &wl.qh, ());
+                        wl.gamma = Some((control, output.wl));
+                    }
+                }
+                gamma::GEffect::Release => {
+                    if let Some((control, _)) = wl.gamma.take() {
+                        control.destroy();
+                    }
+                }
+                gamma::GEffect::Send { size, tenths } => {
+                    if let Some((control, _)) = &wl.gamma
+                        && let Err(e) = send_ramp(control, size, tenths)
+                    {
+                        tracing::warn!("could not set the gamma: {e:#}");
+                    }
+                }
             }
         }
+        let _ = wl.conn.flush();
+    }
+
+    /// Feeds the compositor's gamma events to the gamma state.
+    fn sync_gamma(&mut self) {
+        let Some(wl) = &mut self.wl else {
+            return;
+        };
+        if wl.state.gamma_events.is_empty() {
+            return;
+        }
+        let held = wl.gamma.as_ref().map(|(_, output)| output.clone());
+        let events = std::mem::take(&mut wl.state.gamma_events);
+        let mut fx = Vec::new();
+        for event in events {
+            fx.extend(match event {
+                GammaEvent::Size(n) => self.gamma.size(n),
+                GammaEvent::Failed => {
+                    tracing::warn!("gamma is busy (night light on?)");
+                    self.gamma.failed()
+                }
+                GammaEvent::OutputGone(output) if held.as_ref() == Some(&output) => {
+                    let name = self.gamma.json().output.unwrap_or_default();
+                    self.gamma.output_gone(&name)
+                }
+                GammaEvent::OutputGone(_) => Vec::new(),
+            });
+        }
+        self.apply_gamma(fx);
+        self.broadcast();
     }
 
     fn current(&self) -> StatusJson {
-        StatusJson::new(&self.status, self.panel_open, Instant::now())
+        let mut json = StatusJson::new(&self.status, self.panel_open, Instant::now());
+        json.gamma = self.gamma.json();
+        json
     }
 
     fn watch(&mut self, id: u64, stream: &UnixStream) {
@@ -554,6 +650,25 @@ struct Wl {
     token: RegistrationToken,
     /// The connection broke (the compositor is gone); the daemon stops.
     failed: Rc<Cell<bool>>,
+    /// The gamma control while the boost is on, and its output.
+    gamma: Option<(ZwlrGammaControlV1, WlOutput)>,
+}
+
+/// Writes the ramp for `tenths` to a memfd and hands it to the compositor.
+fn send_ramp(control: &ZwlrGammaControlV1, size: u32, tenths: u8) -> Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    let fd = rustix::fs::memfd_create("valw-gamma", rustix::fs::MemfdFlags::CLOEXEC)
+        .context("could not create the gamma memfd")?;
+    let bytes: Vec<u8> = gamma::ramp(size, tenths)
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
+    let mut file = std::fs::File::from(fd);
+    file.write_all(&bytes).context("could not write the gamma ramp")?;
+    std::io::Seek::rewind(&mut file).context("could not rewind the gamma memfd")?;
+    control.set_gamma(file.as_fd());
+    Ok(())
 }
 
 impl Wl {
@@ -583,6 +698,7 @@ impl Wl {
             qh,
             token,
             failed,
+            gamma: None,
         })
     }
 }
@@ -863,6 +979,28 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
         let err = client_at(&socket, &Request::Record).unwrap_err();
         assert_eq!(err.to_string(), "valw gamebar is not running");
+    }
+
+    #[test]
+    fn gamma_without_compositor_errors() {
+        let rig = start(tempfile::tempdir().unwrap());
+        for action in [GammaAction::On, GammaAction::Toggle] {
+            let reply = rig.ask(Request::Gamma { action });
+            assert!(!reply.ok, "{action:?}");
+            assert_eq!(reply.error.as_deref(), Some(GAMMA_UNAVAILABLE));
+        }
+        // Off has nothing to undo.
+        assert!(rig.ask(Request::Gamma { action: GammaAction::Off }).ok);
+        // The level is a setting: remembered without a compositor.
+        let reply = rig.ask(Request::Gamma {
+            action: GammaAction::Level(16),
+        });
+        assert!(reply.ok, "{reply:?}");
+        let status = rig.ask(Request::State).status.unwrap();
+        assert_eq!(status.gamma.level, 1.6);
+        assert!(!status.gamma.on);
+        let path = rig.dir.path().join("state/gamebar.toml");
+        assert_eq!(state::load(&path).gamma_level, 16);
     }
 
     #[test]
