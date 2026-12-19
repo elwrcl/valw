@@ -148,7 +148,13 @@ mod tests {
     fn on_waits_for_size() {
         let mut c = Ctl::new(14);
         assert_eq!(c.on(OUT.into()), vec![GEffect::Acquire(OUT.into())]);
-        assert_eq!(c.size(256), vec![GEffect::Send { size: 256, tenths: 14 }]);
+        assert_eq!(
+            c.size(256),
+            vec![GEffect::Send {
+                size: 256,
+                tenths: 14
+            }]
+        );
         let j = c.json();
         assert!(j.on && !j.busy);
         assert_eq!(j.output.as_deref(), Some(OUT));
@@ -160,7 +166,13 @@ mod tests {
         let mut c = Ctl::new(14);
         c.on(OUT.into());
         c.size(256);
-        assert_eq!(c.level(16), vec![GEffect::Send { size: 256, tenths: 16 }]);
+        assert_eq!(
+            c.level(16),
+            vec![GEffect::Send {
+                size: 256,
+                tenths: 16
+            }]
+        );
         assert_eq!(c.json().level, 1.6);
     }
 
@@ -169,7 +181,13 @@ mod tests {
         let mut c = Ctl::new(14);
         assert_eq!(c.level(18), vec![]);
         c.on(OUT.into());
-        assert_eq!(c.size(256), vec![GEffect::Send { size: 256, tenths: 18 }]);
+        assert_eq!(
+            c.size(256),
+            vec![GEffect::Send {
+                size: 256,
+                tenths: 18
+            }]
+        );
     }
 
     #[test]
@@ -214,7 +232,13 @@ mod tests {
         );
         // The new control reports its own size before anything is sent.
         assert_eq!(c.level(15), vec![]);
-        assert_eq!(c.size(1024), vec![GEffect::Send { size: 1024, tenths: 15 }]);
+        assert_eq!(
+            c.size(1024),
+            vec![GEffect::Send {
+                size: 1024,
+                tenths: 15
+            }]
+        );
     }
 
     #[test]

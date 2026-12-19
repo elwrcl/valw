@@ -5,7 +5,9 @@ use ab_glyph::FontRef;
 use chrono::{DateTime, Local};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-use super::layout::{Board, CLIP_ROW, CLIPS_SIZE, GRID, HEADER, Module, PAD, Rect, capture_parts};
+use super::layout::{
+    Board, CLIP_ROW, CLIPS_SIZE, GRID, HEADER, Module, PAD, Rect, capture_parts, display_parts,
+};
 use crate::editor::text;
 use crate::gamebar::clips::Clip;
 use crate::gamebar::proto::StatusJson;
@@ -413,6 +415,83 @@ pub fn capture(cx: &mut Cx, rect: Rect, status: &StatusJson) {
     }
 }
 
+/// The DISPLAY card: gamma toggle, level, output, busy line.
+pub fn display(cx: &mut Cx, rect: Rect, status: &StatusJson) {
+    let p = display_parts();
+    let at = |r: Rect| Rect {
+        x: rect.x + r.x,
+        y: rect.y + r.y,
+        ..r
+    };
+    let Accents { rec, replay, text } = cx.accents;
+    let g = &status.gamma;
+
+    // ■ GAMMA [toggle]
+    let row = at(p.gamma_row);
+    let mark = Rect {
+        x: row.x + PAD,
+        y: row.y + row.h / 2.0 - 3.0,
+        w: 6.0,
+        h: 6.0,
+    };
+    if g.on {
+        cx.fill(mark, replay, 1.0);
+    } else {
+        cx.fill(mark, text, OFF);
+    }
+    cx.text("GAMMA", row, Align::Left, PAD + 12.0, text, 1.0);
+    cx.toggle(at(p.gamma_toggle), g.on, replay, true);
+
+    // LEVEL ◂ 1.4 ▸
+    let tenths = (g.level * 10.0).round() as u8;
+    cx.text("LEVEL", at(p.level_row), Align::Left, PAD, text, 1.0);
+    let down = tenths > crate::gamebar::gamma::MIN_TENTHS;
+    let up = tenths < crate::gamebar::gamma::MAX_TENTHS;
+    for (r, label, enabled) in [(p.down, "-", down), (p.up, "+", up)] {
+        let r = at(r);
+        let a = if enabled { 1.0 } else { OFF };
+        cx.border(r, text, 0.3 * a);
+        cx.text(label, r, Align::Centre, 0.0, text, a);
+    }
+    let level = at(p.level);
+    cx.border(level, text, 0.3);
+    let shown = crate::gamebar::gamma::format_level(tenths);
+    cx.text(
+        &shown,
+        level,
+        Align::Centre,
+        0.0,
+        if g.on { replay } else { text },
+        1.0,
+    );
+
+    // OUTPUT and the status line.
+    let out = at(p.output_row);
+    cx.hline(out.x + PAD, out.y, out.w - 2.0 * PAD, text, 0.08);
+    cx.text("OUTPUT", out, Align::Left, PAD, text, DIM);
+    let name = g.output.as_deref().unwrap_or("—");
+    let name = cx.fit(name, LABEL, out.w / 2.0);
+    cx.text(&name, out, Align::Right, PAD, text, 1.0);
+    let line = at(p.status_row);
+    if g.busy {
+        let msg = cx.fit(GAMMA_BUSY, LABEL, line.w - 2.0 * PAD);
+        cx.text(&msg, line, Align::Left, PAD, rec, 1.0);
+    } else {
+        let state = if g.on { "BOOSTED" } else { "NORMAL" };
+        cx.text(
+            &format!("STATUS // {state}"),
+            line,
+            Align::Left,
+            PAD,
+            text,
+            DIM,
+        );
+    }
+}
+
+/// Shown when another client (night light) holds the gamma.
+pub const GAMMA_BUSY: &str = "GAMMA BUSY — NIGHT LIGHT ON?";
+
 /// The RECENT CLIPS card's body: `Game  HH:MM` rows.
 pub fn clips(cx: &mut Cx, rect: Rect, clips: &[Clip]) {
     let text = cx.accents.text;
@@ -447,7 +526,7 @@ mod tests {
 
     use super::*;
     use crate::gamebar::panel::layout::tests::status;
-    use crate::gamebar::panel::layout::{CaptureCard, ClipsCard};
+    use crate::gamebar::panel::layout::{CaptureCard, ClipsCard, DisplayCard};
 
     fn render(status: &StatusJson, size: (u32, u32), scale: f32) -> (Board, Pixmap) {
         let clips = ClipsCard::new(Vec::new());
@@ -612,7 +691,7 @@ mod tests {
             clip("Hades II", 7200),
             clip("A very long game title that will not fit the row", 9000),
         ]);
-        let modules: [&dyn Module; 2] = [&CaptureCard, &clips];
+        let modules: [&dyn Module; 3] = [&CaptureCard, &clips, &DisplayCard];
         let board = Board::new("HDMI-A-1", (1366.0, 768.0), &BTreeMap::new(), &modules);
         let palette = crate::theme::current();
         let accents = crate::theme::accents();
@@ -640,4 +719,58 @@ mod tests {
     }
 
     use std::time::SystemTime;
+
+    fn render_display(status: &StatusJson) -> (Board, Pixmap) {
+        let clips = ClipsCard::new(Vec::new());
+        let modules: [&dyn Module; 3] = [&CaptureCard, &clips, &DisplayCard];
+        let board = Board::new("HDMI-A-1", (1366.0, 768.0), &BTreeMap::new(), &modules);
+        let p = panel(
+            &board,
+            &modules,
+            status,
+            (1366, 768),
+            1.0,
+            Palette::DEFAULT,
+            Accents::DEFAULT,
+        );
+        (board, p)
+    }
+
+    fn display_row(board: &Board, r: Rect) -> Rect {
+        let card = board.cards[2].rect;
+        Rect {
+            x: card.x + r.x,
+            y: card.y + r.y,
+            ..r
+        }
+    }
+
+    #[test]
+    fn display_busy_line_drawn() {
+        let (board, idle) = render_display(&status());
+        let mut busy = status();
+        busy.gamma.busy = true;
+        let (_, busy) = render_display(&busy);
+        let line = display_row(&board, display_parts().status_row);
+        assert!(diff(&idle, &busy, line) > 20, "busy text drawn");
+        assert!(
+            count(&busy, line, Accents::DEFAULT.rec) > 10,
+            "in the error colour"
+        );
+    }
+
+    #[test]
+    fn display_gamma_on_uses_accent() {
+        let (board, off) = render_display(&status());
+        let mut on = status();
+        on.gamma.on = true;
+        on.gamma.output = Some("HDMI-A-1".into());
+        let (_, on) = render_display(&on);
+        let row = display_row(&board, display_parts().gamma_row);
+        assert!(
+            count(&on, row, Accents::DEFAULT.replay) > count(&off, row, Accents::DEFAULT.replay)
+        );
+        let out = display_row(&board, display_parts().output_row);
+        assert!(diff(&off, &on, out) > 20, "output name drawn");
+    }
 }

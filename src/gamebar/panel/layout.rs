@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::draw::Cx;
 use crate::gamebar::clips::{self, Clip};
-use crate::gamebar::proto::{Request, StatusJson};
+use crate::gamebar::proto::{GammaAction, Request, StatusJson};
 use crate::gamebar::state::{CardPos, REPLAY_SECONDS};
 pub use crate::picker::layout::Rect;
 
@@ -41,6 +41,10 @@ pub trait Module {
     fn draw(&self, cx: &mut Cx, rect: Rect, status: &StatusJson);
     /// `at` is relative to the card's top-left.
     fn click(&mut self, at: (f32, f32), status: &StatusJson) -> Option<Action>;
+    /// Default spot in the left column (else down the right).
+    fn left(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,15 +92,18 @@ impl Board {
                 h: STRIP_H,
             })
             .collect();
-        // Default spots: the first card top-left, the rest down the right.
-        let mut right_y = TOP;
+        // Default spots: the first card and left-column cards down the
+        // left, the rest down the right.
+        let (mut left_y, mut right_y) = (TOP, TOP);
         let cards = modules
             .iter()
             .enumerate()
             .map(|(i, m)| {
                 let (w, h) = m.size();
-                let (x, y) = if i == 0 {
-                    (MARGIN, TOP)
+                let (x, y) = if i == 0 || m.left() {
+                    let y = left_y;
+                    left_y += h + MARGIN;
+                    (MARGIN, y)
                 } else {
                     let y = right_y;
                     right_y += h + MARGIN;
@@ -381,6 +388,110 @@ impl Module for ClipsCard {
         let i = (0..self.clips.len()).find(|&i| ClipsCard::row(i).contains(at))?;
         let folder = self.clips[i].path.parent()?.to_path_buf();
         Some(Action::OpenPath(folder))
+    }
+}
+
+/// The DISPLAY card's controls, relative to the card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayParts {
+    pub gamma_row: Rect,
+    pub gamma_toggle: Rect,
+    pub level_row: Rect,
+    /// `-`: one step down.
+    pub down: Rect,
+    pub level: Rect,
+    /// `+`: one step up.
+    pub up: Rect,
+    pub output_row: Rect,
+    pub status_row: Rect,
+}
+
+pub const DISPLAY_SIZE: (f32, f32) = (272.0, HEADER + PAD + 4.0 * ROW + GRID);
+
+pub fn display_parts() -> DisplayParts {
+    let w = DISPLAY_SIZE.0;
+    let row = |i: usize| Rect {
+        x: 0.0,
+        y: HEADER + PAD / 2.0 + i as f32 * ROW,
+        w,
+        h: ROW,
+    };
+    let gamma_row = row(0);
+    let gamma_toggle = Rect {
+        x: w - PAD - TOGGLE.0,
+        y: gamma_row.y + (ROW - TOGGLE.1) / 2.0,
+        w: TOGGLE.0,
+        h: TOGGLE.1,
+    };
+    let level_row = row(1);
+    // `- 1.4 +` at the right end of the row.
+    let arrow = |x: f32| Rect {
+        x,
+        y: level_row.y + 4.0,
+        w: 22.0,
+        h: ROW - 8.0,
+    };
+    let up = arrow(w - PAD - 22.0);
+    let level = Rect {
+        x: up.x - 4.0 - CHIP_W,
+        w: CHIP_W,
+        ..up
+    };
+    let down = arrow(level.x - 4.0 - 22.0);
+    DisplayParts {
+        gamma_row,
+        gamma_toggle,
+        level_row,
+        down,
+        level,
+        up,
+        output_row: row(2),
+        status_row: row(3),
+    }
+}
+
+/// Gamma boost: on/off, level, the output it is on.
+#[derive(Debug, Default)]
+pub struct DisplayCard;
+
+impl Module for DisplayCard {
+    fn id(&self) -> &'static str {
+        "display"
+    }
+
+    fn title(&self) -> &'static str {
+        "DISPLAY"
+    }
+
+    fn size(&self) -> (f32, f32) {
+        DISPLAY_SIZE
+    }
+
+    fn draw(&self, cx: &mut Cx, rect: Rect, status: &StatusJson) {
+        super::draw::display(cx, rect, status);
+    }
+
+    fn click(&mut self, at: (f32, f32), status: &StatusJson) -> Option<Action> {
+        let p = display_parts();
+        let tenths = (status.gamma.level * 10.0).round() as u8;
+        let gamma = |action| Some(Action::Engine(Request::Gamma { action }));
+        if p.down.contains(at) {
+            (tenths > crate::gamebar::gamma::MIN_TENTHS)
+                .then(|| gamma(GammaAction::Level(tenths - 1)))
+                .flatten()
+        } else if p.up.contains(at) {
+            (tenths < crate::gamebar::gamma::MAX_TENTHS)
+                .then(|| gamma(GammaAction::Level(tenths + 1)))
+                .flatten()
+        } else if p.gamma_row.contains(at) {
+            gamma(GammaAction::Toggle)
+        } else {
+            None
+        }
+    }
+
+    fn left(&self) -> bool {
+        true
     }
 }
 
@@ -694,5 +805,90 @@ pub(crate) mod tests {
             std::fs::write(dir.path().join(format!("G/{i}.mp4")), b"").unwrap();
         }
         assert_eq!(ClipsCard::open(dir.path()).clips.len(), 5);
+    }
+
+    fn centre_of(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn gamma(tenths: u8) -> StatusJson {
+        let mut st = status();
+        st.gamma.level = f64::from(tenths) / 10.0;
+        st
+    }
+
+    #[test]
+    fn display_click_toggle() {
+        let p = display_parts();
+        assert_eq!(
+            DisplayCard.click(centre_of(p.gamma_toggle), &status()),
+            Some(Action::Engine(Request::Gamma {
+                action: GammaAction::Toggle
+            }))
+        );
+        assert_eq!(
+            DisplayCard.click(centre_of(p.gamma_row), &status()),
+            Some(Action::Engine(Request::Gamma {
+                action: GammaAction::Toggle
+            }))
+        );
+    }
+
+    #[test]
+    fn display_level_steps() {
+        let p = display_parts();
+        let level = |t: u8| {
+            Some(Action::Engine(Request::Gamma {
+                action: GammaAction::Level(t),
+            }))
+        };
+        assert_eq!(DisplayCard.click(centre_of(p.down), &gamma(14)), level(13));
+        assert_eq!(DisplayCard.click(centre_of(p.up), &gamma(14)), level(15));
+        assert_eq!(DisplayCard.click(centre_of(p.up), &gamma(20)), None);
+        assert_eq!(DisplayCard.click(centre_of(p.down), &gamma(10)), None);
+        // The number itself and the output row do nothing.
+        assert_eq!(DisplayCard.click(centre_of(p.level), &gamma(14)), None);
+        assert_eq!(DisplayCard.click(centre_of(p.output_row), &gamma(14)), None);
+    }
+
+    #[test]
+    fn display_parts_fit_the_card() {
+        let p = display_parts();
+        let card = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: DISPLAY_SIZE.0,
+            h: DISPLAY_SIZE.1,
+        };
+        for r in [
+            p.gamma_row,
+            p.gamma_toggle,
+            p.level_row,
+            p.down,
+            p.level,
+            p.up,
+            p.output_row,
+            p.status_row,
+        ] {
+            assert!(
+                r.x >= 0.0 && r.y >= HEADER && r.x + r.w <= card.w && r.y + r.h <= card.h - GRID,
+                "{r:?}"
+            );
+        }
+        assert!(p.down.x + p.down.w <= p.level.x && p.level.x + p.level.w <= p.up.x);
+    }
+
+    #[test]
+    fn display_card_in_board_defaults() {
+        let clips = ClipsCard::new(Vec::new());
+        let modules: [&dyn Module; 3] = [&CaptureCard, &clips, &DisplayCard];
+        let board = Board::new("HDMI-A-1", (1366.0, 768.0), &BTreeMap::new(), &modules);
+        assert_eq!(board.strip.len(), 3);
+        let (cap, display) = (board.cards[0].rect, board.cards[2].rect);
+        // Left column, under CAPTURE, fully on screen, no overlap.
+        assert_eq!(display.x, cap.x);
+        assert!(display.y >= cap.y + cap.h);
+        assert!(display.y + display.h <= 768.0);
+        assert!(board.cards[2].shown);
     }
 }

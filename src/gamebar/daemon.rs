@@ -27,8 +27,8 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use wayland_client::{Connection, DispatchError, EventQueue, QueueHandle};
 
 use super::engine::{Cmd, Deps, Driver, Status};
-use super::panel::{self, Panel, gl::Gles, layout::Action};
 use super::gamma;
+use super::panel::{self, Panel, gl::Gles, layout::Action};
 use super::proto::{self, GammaAction, Reply, Request, StatusJson};
 use super::state;
 use crate::config;
@@ -502,7 +502,10 @@ impl Daemon {
             self.apply_gamma(fx);
             return Ok(());
         }
-        let wl = self.wl.as_ref().filter(|wl| wl.state.gamma_manager.is_some());
+        let wl = self
+            .wl
+            .as_ref()
+            .filter(|wl| wl.state.gamma_manager.is_some());
         let Some(wl) = wl else {
             return Err(GAMMA_UNAVAILABLE.into());
         };
@@ -665,7 +668,8 @@ fn send_ramp(control: &ZwlrGammaControlV1, size: u32, tenths: u8) -> Result<()> 
         .flat_map(|v| v.to_ne_bytes())
         .collect();
     let mut file = std::fs::File::from(fd);
-    file.write_all(&bytes).context("could not write the gamma ramp")?;
+    file.write_all(&bytes)
+        .context("could not write the gamma ramp")?;
     std::io::Seek::rewind(&mut file).context("could not rewind the gamma memfd")?;
     control.set_gamma(file.as_fd());
     Ok(())
@@ -990,7 +994,12 @@ mod tests {
             assert_eq!(reply.error.as_deref(), Some(GAMMA_UNAVAILABLE));
         }
         // Off has nothing to undo.
-        assert!(rig.ask(Request::Gamma { action: GammaAction::Off }).ok);
+        assert!(
+            rig.ask(Request::Gamma {
+                action: GammaAction::Off
+            })
+            .ok
+        );
         // The level is a setting: remembered without a compositor.
         let reply = rig.ask(Request::Gamma {
             action: GammaAction::Level(16),

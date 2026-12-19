@@ -196,10 +196,18 @@ mod tests {
             },
             Request::State,
             Request::Watch,
-            Request::Gamma { action: GammaAction::On },
-            Request::Gamma { action: GammaAction::Off },
-            Request::Gamma { action: GammaAction::Toggle },
-            Request::Gamma { action: GammaAction::Level(16) },
+            Request::Gamma {
+                action: GammaAction::On,
+            },
+            Request::Gamma {
+                action: GammaAction::Off,
+            },
+            Request::Gamma {
+                action: GammaAction::Toggle,
+            },
+            Request::Gamma {
+                action: GammaAction::Level(16),
+            },
         ];
         for req in all {
             let line = encode(&req);
@@ -208,11 +216,15 @@ mod tests {
         }
         assert_eq!(
             parse_request(r#"{"cmd":"gamma","action":"on"}"#),
-            Ok(Request::Gamma { action: GammaAction::On })
+            Ok(Request::Gamma {
+                action: GammaAction::On
+            })
         );
         assert_eq!(
             parse_request(r#"{"cmd":"gamma","action":{"level":14}}"#),
-            Ok(Request::Gamma { action: GammaAction::Level(14) })
+            Ok(Request::Gamma {
+                action: GammaAction::Level(14)
+            })
         );
         assert_eq!(
             parse_request(r#"{"cmd":"save"}"#),
@@ -257,7 +269,12 @@ mod tests {
         ];
         want.sort();
         assert_eq!(keys, want);
-        let mut gamma: Vec<_> = value["gamma"].as_object().unwrap().keys().cloned().collect();
+        let mut gamma: Vec<_> = value["gamma"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
         gamma.sort();
         assert_eq!(gamma, ["busy", "level", "on", "output"]);
         // Off until the daemon says otherwise; the level is the setting.

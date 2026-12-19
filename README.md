@@ -58,7 +58,7 @@ binds {
 | `valw toolbar` | Pick a mode from a floating bar, with a timer and options; `--state`, `--set KEY=VALUE` and `--run [MODE]` drive it without the bar (the Noctalia plugin uses them) |
 | `valw edit FILE` | The markup editor (clicking a preview opens it) |
 | `valw backdrop` | Keep running: the liquid-paint background behind niri's overview (below) |
-| `valw gamebar` | Keep running: the gamebar daemon (replay buffer, recording, overlay panel); see [gamebar](#gamebar). Clients: `toggle`, `record`, `save [SECONDS]`, `replay on\|off\|toggle`, `--state`, `--watch`, `--set KEY=VALUE` |
+| `valw gamebar` | Keep running: the gamebar daemon (replay buffer, recording, overlay panel); see [gamebar](#gamebar). Clients: `toggle`, `record`, `save [SECONDS]`, `replay on\|off\|toggle`, `gamma on\|off\|toggle\|LEVEL`, `--state`, `--watch`, `--set KEY=VALUE` |
 | `valw doctor` | What the compositor and system support |
 
 Capture commands take `--clipboard-only`, `-o PATH` (`-` for stdout),
@@ -93,6 +93,14 @@ it is off.
   focused output, so a clip saved from the panel, a recording stopped from it
   and a replay saved soon after closing it can contain the panel. Use
   `Alt+F9`/`Alt+F10` in-game.
+- **Gamma boost:** the `DISPLAY` card (or `valw gamebar gamma
+  on|off|toggle|1.0–2.0`) raises the gamma of the focused output to see into
+  dark scenes; the other output is untouched. Turn it off when done; it is
+  always off when the daemon starts, and if the daemon stops the compositor
+  restores the normal gamma. The level (default 1.4) is remembered. Only one
+  program can set gamma: with Noctalia's night light on, the card says
+  `GAMMA BUSY — NIGHT LIGHT ON?`. Clips should keep normal brightness (gsr
+  captures before the gamma ramp is applied).
 - **Noctalia:** with `programs.valw.noctalia.enable`, the plugin adds a
   `gamebar` bar widget (green while replay runs, red while recording; left
   click toggles the panel, right click saves) and a `replay` tile. Setup:

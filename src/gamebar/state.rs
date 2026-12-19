@@ -90,7 +90,9 @@ fn parse(text: &str) -> Result<GamebarState> {
         bail!("replay_seconds must be 10, 30, 60, 120 or 300, not {replay_seconds}");
     }
     let gamma_level = match file.gamma_level {
-        Some(v) => crate::gamebar::gamma::parse_level(&format!("{v}")).map_err(anyhow::Error::msg)?,
+        Some(v) => {
+            crate::gamebar::gamma::parse_level(&format!("{v}")).map_err(anyhow::Error::msg)?
+        }
         None => fallback.gamma_level,
     };
     Ok(GamebarState {
@@ -237,7 +239,10 @@ mod tests {
         let s = apply_sets(defaults(), &["gamma_level=1.8".to_string()]).unwrap();
         assert_eq!(s.gamma_level, 18);
         let err = apply_sets(defaults(), &["gamma_level=3".to_string()]).unwrap_err();
-        assert!(format!("{err:#}").contains("gamma level must be"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("gamma level must be"),
+            "{err:#}"
+        );
     }
 
     #[test]

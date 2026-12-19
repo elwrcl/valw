@@ -29,7 +29,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use self::gl::{Dissolve, Gles};
-use self::layout::{Action, Board, CaptureCard, ClipsCard, HEADER, Hit, Module};
+use self::layout::{Action, Board, CaptureCard, ClipsCard, DisplayCard, HEADER, Hit, Module};
 use crate::error::HintExt;
 use crate::gamebar::proto::StatusJson;
 use crate::gamebar::state::CardPos;
@@ -403,8 +403,11 @@ impl Panel {
         let accents = crate::theme::accents();
         // The font lookup runs fc-match: do it now, not in the first draw.
         let _ = crate::theme::font();
-        let modules: Vec<Box<dyn Module>> =
-            vec![Box::new(CaptureCard), Box::new(ClipsCard::open(clip_root))];
+        let modules: Vec<Box<dyn Module>> = vec![
+            Box::new(CaptureCard),
+            Box::new(ClipsCard::open(clip_root)),
+            Box::new(DisplayCard),
+        ];
         let size = (output.geom.width as f32, output.geom.height as f32);
         let ui = Ui::new(
             &output.geom.name,
