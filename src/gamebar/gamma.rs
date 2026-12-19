@@ -99,8 +99,12 @@ impl Ctl {
         self.send()
     }
 
-    /// Another client holds the gamma.
+    /// Another client holds the gamma. Ignored once we let go: a late
+    /// `failed` (an output going away) is not a busy gamma.
     pub fn failed(&mut self) -> Vec<GEffect> {
+        if self.output.is_none() {
+            return Vec::new();
+        }
         let fx = self.off();
         self.busy = true;
         fx
@@ -112,6 +116,10 @@ impl Ctl {
         } else {
             Vec::new()
         }
+    }
+
+    pub fn tenths(&self) -> u8 {
+        self.tenths
     }
 
     pub fn is_on(&self) -> bool {
@@ -210,6 +218,16 @@ mod tests {
         assert!(j.busy && !j.on);
         // A late size for the released control does nothing.
         assert_eq!(c.size(256), vec![]);
+    }
+
+    #[test]
+    fn failed_while_off_is_not_busy() {
+        // A late failed (e.g. the output went away) after we let go.
+        let mut c = Ctl::new(14);
+        c.on(OUT.into());
+        c.output_gone(OUT);
+        assert_eq!(c.failed(), vec![]);
+        assert!(!c.json().busy);
     }
 
     #[test]

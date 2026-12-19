@@ -166,6 +166,7 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
     handle
         .insert_source(status_rx, |event, _, d| {
             if let ChannelEvent::Msg(status) = event {
+                d.adopt_gamma_level(status.settings.gamma_level);
                 d.status = status;
                 d.broadcast();
             }
@@ -295,11 +296,12 @@ impl Daemon {
     fn handle(&mut self, request: Request) -> Reply {
         let result = self.run(request);
         // Asked after the command, so the reply already shows its effect.
-        let status = self
-            .driver
-            .status()
-            .ok()
-            .map(|s| StatusJson::new(&s, self.panel_open, Instant::now()));
+        let status = self.driver.status().ok().map(|s| {
+            self.adopt_gamma_level(s.settings.gamma_level);
+            let mut json = StatusJson::new(&s, self.panel_open, Instant::now());
+            json.gamma = self.gamma.json();
+            json
+        });
         let error = match result {
             Err(e) => Some(e),
             Ok(()) if status.is_none() => Some(ENGINE_GONE.to_string()),
@@ -521,6 +523,14 @@ impl Daemon {
         let fx = self.gamma.on(output.geom.name);
         self.apply_gamma(fx);
         Ok(())
+    }
+
+    /// The saved level changed (a `--set` or the panel): the boost follows.
+    fn adopt_gamma_level(&mut self, tenths: u8) {
+        if tenths != self.gamma.tenths() {
+            let fx = self.gamma.level(tenths);
+            self.apply_gamma(fx);
+        }
     }
 
     /// Carries out what the gamma state asks of the compositor.
@@ -1010,6 +1020,38 @@ mod tests {
         assert!(!status.gamma.on);
         let path = rig.dir.path().join("state/gamebar.toml");
         assert_eq!(state::load(&path).gamma_level, 16);
+    }
+
+    #[test]
+    fn set_gamma_level_reaches_the_gamma_state() {
+        let rig = start(tempfile::tempdir().unwrap());
+        let socket = rig.socket();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || watch_at(&socket, |s| tx.send(s).is_ok()));
+        assert_eq!(
+            lines
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .gamma
+                .level,
+            1.4
+        );
+        assert!(
+            rig.ask(Request::Set {
+                pairs: vec!["gamma_level=1.8".into()],
+            })
+            .ok
+        );
+        // Watchers (the panel and the bar) see the new level.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = lines.recv_timeout(left).expect("the new level never came");
+            if line.gamma.level == 1.8 {
+                break;
+            }
+        }
+        rig.stop().unwrap();
     }
 
     #[test]
