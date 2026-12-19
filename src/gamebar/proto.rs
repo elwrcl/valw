@@ -30,8 +30,32 @@ pub enum Request {
         pairs: Vec<String>,
     },
     State,
+    /// Gamma boost on the focused output.
+    Gamma {
+        action: GammaAction,
+    },
     /// Keep the connection: a `StatusJson` line now and on every change.
     Watch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GammaAction {
+    On,
+    Off,
+    Toggle,
+    /// Tenths: 14 = 1.4.
+    Level(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GammaJson {
+    pub on: bool,
+    pub level: f64,
+    /// The output the boost is on.
+    pub output: Option<String>,
+    /// Another client (night light) holds the gamma.
+    pub busy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +85,7 @@ pub struct StatusJson {
     pub output: Option<String>,
     /// The theme's state colours as `#rrggbb`, for the Noctalia bridge.
     pub accents: AccentsJson,
+    pub gamma: GammaJson,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,6 +130,13 @@ impl StatusJson {
             error: status.error.clone(),
             output: status.output.clone(),
             accents: accents_json(),
+            // Off here; the daemon fills in its gamma state.
+            gamma: GammaJson {
+                on: false,
+                level: f64::from(status.settings.gamma_level) / 10.0,
+                output: None,
+                busy: false,
+            },
         }
     }
 }
@@ -164,12 +196,24 @@ mod tests {
             },
             Request::State,
             Request::Watch,
+            Request::Gamma { action: GammaAction::On },
+            Request::Gamma { action: GammaAction::Off },
+            Request::Gamma { action: GammaAction::Toggle },
+            Request::Gamma { action: GammaAction::Level(16) },
         ];
         for req in all {
             let line = encode(&req);
             assert!(line.ends_with('\n') && !line.trim_end().contains('\n'));
             assert_eq!(parse_request(&line), Ok(req));
         }
+        assert_eq!(
+            parse_request(r#"{"cmd":"gamma","action":"on"}"#),
+            Ok(Request::Gamma { action: GammaAction::On })
+        );
+        assert_eq!(
+            parse_request(r#"{"cmd":"gamma","action":{"level":14}}"#),
+            Ok(Request::Gamma { action: GammaAction::Level(14) })
+        );
         assert_eq!(
             parse_request(r#"{"cmd":"save"}"#),
             Ok(Request::Save { seconds: None })
@@ -209,9 +253,16 @@ mod tests {
             "error",
             "output",
             "accents",
+            "gamma",
         ];
         want.sort();
         assert_eq!(keys, want);
+        let mut gamma: Vec<_> = value["gamma"].as_object().unwrap().keys().cloned().collect();
+        gamma.sort();
+        assert_eq!(gamma, ["busy", "level", "on", "output"]);
+        // Off until the daemon says otherwise; the level is the setting.
+        assert_eq!(value["gamma"]["on"], false);
+        assert_eq!(value["gamma"]["level"], 1.4);
         assert_eq!(value["recording_secs"], 134);
         assert_eq!(value["recording"], true);
         assert_eq!(value["panel"], true);

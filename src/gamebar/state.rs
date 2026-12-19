@@ -20,8 +20,15 @@ pub struct GamebarState {
     pub replay_seconds: u32,
     pub mic: bool,
     pub game_audio: bool,
+    /// Gamma boost level in tenths (14 = 1.4); written as `gamma_level = 1.4`.
+    #[serde(serialize_with = "tenths_as_level")]
+    pub gamma_level: u8,
     /// Key: `"<output>/<card id>"`.
     pub cards: BTreeMap<String, CardPos>,
+}
+
+fn tenths_as_level<S: serde::Serializer>(tenths: &u8, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(f64::from(*tenths) / 10.0)
 }
 
 /// The file, every key optional.
@@ -31,6 +38,7 @@ struct File {
     replay_seconds: Option<u32>,
     mic: Option<bool>,
     game_audio: Option<bool>,
+    gamma_level: Option<f64>,
     cards: Option<BTreeMap<String, CardPos>>,
 }
 
@@ -50,6 +58,7 @@ pub fn defaults() -> GamebarState {
         replay_seconds: 30,
         mic: false,
         game_audio: true,
+        gamma_level: crate::gamebar::gamma::DEFAULT_TENTHS,
         cards: BTreeMap::new(),
     }
 }
@@ -80,7 +89,12 @@ fn parse(text: &str) -> Result<GamebarState> {
     if !REPLAY_SECONDS.contains(&replay_seconds) {
         bail!("replay_seconds must be 10, 30, 60, 120 or 300, not {replay_seconds}");
     }
+    let gamma_level = match file.gamma_level {
+        Some(v) => crate::gamebar::gamma::parse_level(&format!("{v}")).map_err(anyhow::Error::msg)?,
+        None => fallback.gamma_level,
+    };
     Ok(GamebarState {
+        gamma_level,
         replay: file.replay.unwrap_or(fallback.replay),
         replay_seconds,
         mic: file.mic.unwrap_or(fallback.mic),
@@ -125,7 +139,13 @@ pub fn apply_sets(mut state: GamebarState, sets: &[String]) -> Result<GamebarSta
             }
             "mic" => state.mic = flag()?,
             "game_audio" => state.game_audio = flag()?,
-            _ => bail!("unknown gamebar key {key:?} (replay, replay_seconds, mic or game_audio)"),
+            "gamma_level" => {
+                state.gamma_level =
+                    crate::gamebar::gamma::parse_level(value).map_err(anyhow::Error::msg)?;
+            }
+            _ => bail!(
+                "unknown gamebar key {key:?} (replay, replay_seconds, mic, game_audio or gamma_level)"
+            ),
         }
     }
     Ok(state)
@@ -190,6 +210,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gamebar.toml");
         std::fs::write(&path, "replay_seconds = 7\n").unwrap();
+        assert_eq!(load(&path), defaults());
+    }
+
+    #[test]
+    fn gamma_level_default_14() {
+        assert_eq!(defaults().gamma_level, 14);
+    }
+
+    #[test]
+    fn gamma_level_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gamebar.toml");
+        let state = GamebarState {
+            gamma_level: 16,
+            ..defaults()
+        };
+        save(&path, &state).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("gamma_level = 1.6"), "{text}");
+        assert_eq!(load(&path).gamma_level, 16);
+    }
+
+    #[test]
+    fn set_gamma_level() {
+        let s = apply_sets(defaults(), &["gamma_level=1.8".to_string()]).unwrap();
+        assert_eq!(s.gamma_level, 18);
+        let err = apply_sets(defaults(), &["gamma_level=3".to_string()]).unwrap_err();
+        assert!(format!("{err:#}").contains("gamma level must be"), "{err:#}");
+    }
+
+    #[test]
+    fn bad_gamma_level_in_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gamebar.toml");
+        std::fs::write(&path, "gamma_level = 2.5\n").unwrap();
         assert_eq!(load(&path), defaults());
     }
 }

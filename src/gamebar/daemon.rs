@@ -28,7 +28,8 @@ use wayland_client::{Connection, DispatchError, EventQueue, QueueHandle};
 
 use super::engine::{Cmd, Deps, Driver, Status};
 use super::panel::{self, Panel, gl::Gles, layout::Action};
-use super::proto::{self, Reply, Request, StatusJson};
+use super::gamma;
+use super::proto::{self, GammaAction, Reply, Request, StatusJson};
 use super::state;
 use crate::config;
 use crate::lock::Lock;
@@ -40,6 +41,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const NOT_RUNNING: &str = "valw gamebar is not running";
 const ENGINE_GONE: &str = "the recording engine stopped";
+const GAMMA_UNAVAILABLE: &str = "gamma control is not available";
 /// A client sending this much without a newline is dropped.
 const MAX_LINE: usize = 64 * 1024;
 
@@ -314,6 +316,7 @@ impl Daemon {
             Request::Save { seconds } => self.driver.send(Cmd::Save(seconds)),
             Request::Replay { on } => self.replay(on),
             Request::Set { pairs } => self.set(&pairs),
+            Request::Gamma { action } => self.gamma(action),
             Request::State | Request::Watch => Ok(()),
         };
         self.broadcast();
@@ -473,6 +476,18 @@ impl Daemon {
         let current = self.driver.status()?.settings;
         let next = state::apply_sets(current, pairs).map_err(|e| format!("{e:#}"))?;
         self.driver.send(Cmd::Settings(next))
+    }
+
+    fn gamma(&mut self, action: GammaAction) -> Result<(), String> {
+        match action {
+            GammaAction::Level(tenths) => {
+                let tenths = gamma::format_level(tenths);
+                self.set(&[format!("gamma_level={tenths}")])
+            }
+            GammaAction::On | GammaAction::Off | GammaAction::Toggle => {
+                Err(GAMMA_UNAVAILABLE.into())
+            }
+        }
     }
 
     fn current(&self) -> StatusJson {

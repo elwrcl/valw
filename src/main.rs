@@ -109,7 +109,7 @@ enum Command {
         /// Print the state as JSON now and on every change, until the daemon stops.
         #[arg(long, conflicts_with = "set")]
         watch: bool,
-        /// Change settings: replay, replay_seconds, mic or game_audio.
+        /// Change settings: replay, replay_seconds, mic, game_audio or gamma_level.
         #[arg(long, value_name = "KEY=VALUE", num_args = 1..)]
         set: Vec<String>,
     },
@@ -150,6 +150,21 @@ enum GamebarAction {
         #[arg(value_enum)]
         switch: Switch,
     },
+    /// Gamma boost on the focused output: on, off, toggle or a level 1.0–2.0.
+    Gamma {
+        #[arg(value_parser = parse_gamma)]
+        action: gamebar::proto::GammaAction,
+    },
+}
+
+fn parse_gamma(s: &str) -> Result<gamebar::proto::GammaAction, String> {
+    use gamebar::proto::GammaAction;
+    match s {
+        "on" => Ok(GammaAction::On),
+        "off" => Ok(GammaAction::Off),
+        "toggle" => Ok(GammaAction::Toggle),
+        level => gamebar::gamma::parse_level(level).map(GammaAction::Level),
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -361,6 +376,7 @@ fn gamebar_command(
                     Switch::Toggle => None,
                 },
             },
+            Some(GamebarAction::Gamma { action }) => Request::Gamma { action },
         }
     };
     let status = gamebar::daemon::check(gamebar::daemon::client(&request)?)?;
@@ -619,6 +635,11 @@ mod tests {
             &["gamebar", "--watch"],
             &["gamebar", "--set", "mic=true", "replay_seconds=60"],
             &["gamebar", "--set", "mic=true", "--set", "game_audio=false"],
+            &["gamebar", "gamma", "on"],
+            &["gamebar", "gamma", "off"],
+            &["gamebar", "gamma", "toggle"],
+            &["gamebar", "gamma", "1.6"],
+            &["gamebar", "gamma", "2"],
         ] {
             assert!(parses(ok), "{ok:?}");
         }
@@ -634,6 +655,9 @@ mod tests {
             &["gamebar", "--state", "toggle"],
             &["gamebar", "--watch", "record"],
             &["gamebar", "fly"],
+            &["gamebar", "gamma"],
+            &["gamebar", "gamma", "2.5"],
+            &["gamebar", "gamma", "bright"],
         ] {
             assert!(!parses(bad), "{bad:?}");
         }

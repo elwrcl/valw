@@ -1248,6 +1248,26 @@ mod tests {
     }
 
     #[test]
+    fn gamma_level_change_does_not_restart_replay() {
+        let mut core = replay_up(30);
+        let mut s = core.settings().clone();
+        s.gamma_level = 18;
+        assert_eq!(
+            cmd(&mut core, Cmd::Settings(s.clone())).unwrap(),
+            vec![Effect::Persist(s)]
+        );
+    }
+
+    #[test]
+    fn gamma_level_change_allowed_while_recording() {
+        let mut core = replay_up(30);
+        cmd(&mut core, Cmd::Record).unwrap();
+        let mut s = core.settings().clone();
+        s.gamma_level = 12;
+        assert!(cmd(&mut core, Cmd::Settings(s)).is_ok());
+    }
+
+    #[test]
     fn replay_on_and_off_persist() {
         let mut core = Core::new(defaults());
         let fx = cmd(&mut core, Cmd::Replay(true)).unwrap();

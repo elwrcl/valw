@@ -405,6 +405,12 @@ pub(crate) mod tests {
                 rec: "#cf7670".into(),
                 replay: "#8ca38a".into(),
             },
+            gamma: crate::gamebar::proto::GammaJson {
+                on: false,
+                level: 1.4,
+                output: None,
+                busy: false,
+            },
         }
     }
 
