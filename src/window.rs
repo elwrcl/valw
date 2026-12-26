@@ -8,26 +8,32 @@ use image::RgbaImage;
 
 use crate::error::Cancelled;
 use crate::niri;
+use crate::wayland::Wayland;
 
 /// How long niri gets to render and write the window.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Lets the user click a window. Returns its pixels and the output it is
 /// on, if niri knows. Esc during the pick is `Cancelled`.
-pub fn capture(cursor: bool) -> Result<(RgbaImage, Option<String>)> {
+pub fn capture(wl: &mut Wayland, cursor: bool) -> Result<(RgbaImage, Option<String>)> {
     let window = niri::pick_window()?.ok_or(Cancelled)?;
-    capture_window(&window, cursor)
+    capture_window(wl, &window, cursor)
 }
 
 /// Captures `window` (chosen by niri's pick or by valw's picker).
 pub fn capture_window(
+    wl: &mut Wayland,
     window: &niri_ipc::Window,
     cursor: bool,
 ) -> Result<(RgbaImage, Option<String>)> {
     tracing::info!("capturing window {} ({:?})", window.id, window.app_id);
-    let tmp = TempFile(temp_path());
-    niri::screenshot_window(window.id, &tmp.0, cursor, TIMEOUT)?;
-    let image = crate::thumbnail::load(&tmp.0)?;
+    let image = if wl.windows_need_ext() {
+        wl.capture_window_ext(window.id, cursor)?
+    } else {
+        let tmp = TempFile(temp_path());
+        niri::screenshot_window(window.id, &tmp.0, cursor, TIMEOUT)?;
+        crate::thumbnail::load(&tmp.0)?
+    };
     let workspaces = niri::workspaces().unwrap_or_else(|e| {
         tracing::warn!("no workspace list: {e:#}");
         Vec::new()

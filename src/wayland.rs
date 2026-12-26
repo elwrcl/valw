@@ -30,6 +30,7 @@ use wayland_client::{
         wl_data_source::WlDataSource, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
     },
 };
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
@@ -44,6 +45,7 @@ use crate::backdrop::Backdrop;
 use crate::capture::Pending;
 use crate::dnd::Outcome;
 use crate::error::HintExt;
+use crate::extcopy;
 use crate::frame::OutputGeom;
 use crate::gamebar::panel::Panel;
 use crate::host::Host;
@@ -77,6 +79,11 @@ pub struct State {
     pub compositor: CompositorState,
     pub layer_shell: Option<LayerShell>,
     pub screencopy: Option<ZwlrScreencopyManagerV1>,
+    pub extcopy: Option<extcopy::Globals>,
+    /// ext-image-copy-capture sessions in flight.
+    pub ext_captures: Vec<extcopy::Pending>,
+    /// Windows and their identifiers, while one is being captured.
+    pub toplevels: Vec<(ExtForeignToplevelHandleV1, String)>,
     pub viewporter: Option<WpViewporter>,
     pub cursor_shape: Option<CursorShapeManager>,
     pub cursor_device: Option<WpCursorShapeDeviceV1>,
@@ -137,6 +144,9 @@ impl Wayland {
                 .context("compositor has no wl_compositor")?,
             layer_shell: LayerShell::bind(&globals, &qh).ok(),
             screencopy: globals.bind(&qh, 1..=3, ()).ok(),
+            extcopy: extcopy::Globals::bind(&globals, &qh),
+            ext_captures: Vec::new(),
+            toplevels: Vec::new(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             cursor_shape: CursorShapeManager::bind(&globals, &qh).ok(),
             cursor_device: None,

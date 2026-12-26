@@ -42,14 +42,19 @@ fn check(level: Level, text: impl Into<String>) -> Check {
 }
 
 /// Globals valw can't work without: (interface, minimum version, used for).
-const REQUIRED: [(&str, u32, &str); 7] = [
+const REQUIRED: [(&str, u32, &str); 6] = [
     ("wl_compositor", 1, "surfaces"),
     ("wl_shm", 1, "pixel buffers"),
     ("wl_seat", 1, "mouse and keyboard"),
     ("zxdg_output_manager_v1", 2, "output names and positions"),
     ("zwlr_layer_shell_v1", 1, "the selection overlay"),
-    ("zwlr_screencopy_manager_v1", 1, "screen capture"),
     ("wp_viewporter", 1, "sharp overlays at fractional scale"),
+];
+
+/// Either one captures the screen; the first is preferred.
+const CAPTURE: [&str; 2] = [
+    "zwlr_screencopy_manager_v1",
+    "ext_image_copy_capture_manager_v1",
 ];
 
 /// Globals that enable a feature: (any of these interfaces, feature).
@@ -80,6 +85,14 @@ pub fn check_globals(globals: &[(String, u32)]) -> Vec<Check> {
             None => check(Level::Fail, format!("{name} missing ({purpose})")),
         });
     }
+    let capture = CAPTURE.iter().find_map(|&n| version(n).map(|v| (n, v)));
+    checks.push(match capture {
+        Some((n, v)) => check(Level::Ok, format!("{n} v{v} (screen capture)")),
+        None => check(
+            Level::Fail,
+            format!("{} missing (screen capture)", CAPTURE.join(" / ")),
+        ),
+    });
     for (names, feature) in OPTIONAL {
         checks.push(
             match names.iter().find_map(|&n| version(n).map(|v| (n, v))) {
@@ -270,12 +283,21 @@ mod tests {
         let checks = check_globals(&list);
         assert!(checks.contains(&check(
             Level::Fail,
-            "zwlr_screencopy_manager_v1 missing (screen capture)"
+            "zwlr_screencopy_manager_v1 / ext_image_copy_capture_manager_v1 missing (screen capture)"
         )));
         assert!(checks.contains(&check(
             Level::Warn,
             "wp_cursor_shape_manager_v1 missing (crosshair cursor in region mode disabled)"
         )));
+    }
+
+    #[test]
+    fn ext_capture_is_enough() {
+        let mut list = niri_26_04();
+        list.retain(|(n, _)| n != "zwlr_screencopy_manager_v1");
+        list.push(("ext_image_copy_capture_manager_v1".into(), 1));
+        let checks = check_globals(&list);
+        assert!(checks.iter().all(|c| c.level == Level::Ok), "{checks:#?}");
     }
 
     #[test]

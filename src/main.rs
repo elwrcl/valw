@@ -6,6 +6,7 @@ mod dnd;
 mod doctor;
 mod editor;
 mod error;
+mod extcopy;
 mod frame;
 mod gamebar;
 mod host;
@@ -439,7 +440,7 @@ fn capture(mode: Mode, common: Common) -> Result<()> {
                 region::Choice::Window => {
                     drop(frames);
                     windowed = true;
-                    window_shot(&outputs, cursor, None)?
+                    window_shot(&mut wl, &outputs, cursor, None)?
                 }
             }
         }
@@ -458,7 +459,7 @@ fn capture(mode: Mode, common: Common) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(150));
                 Some(window)
             };
-            window_shot(&outputs, cursor, chosen)?
+            window_shot(&mut wl, &outputs, cursor, chosen)?
         }
         Mode::Zoom => {
             let focused = focused_output(&outputs);
@@ -508,13 +509,14 @@ fn capture(mode: Mode, common: Common) -> Result<()> {
 /// A window shot, shaped like the other modes' results. The preview goes to
 /// the window's output, or niri's focused one if that is unknown.
 fn window_shot(
+    wl: &mut wayland::Wayland,
     outputs: &[wayland::Output],
     cursor: bool,
     chosen: Option<niri_ipc::Window>,
 ) -> Result<Shots> {
     let (image, output) = match chosen {
-        Some(w) => window::capture_window(&w, cursor)?,
-        None => window::capture(cursor)?,
+        Some(w) => window::capture_window(wl, &w, cursor)?,
+        None => window::capture(wl, cursor)?,
     };
     let source = output.unwrap_or_else(|| outputs[focused_output(outputs)].geom.name.clone());
     Ok((vec![(image, None)], 0, source))

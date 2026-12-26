@@ -18,8 +18,8 @@ use crate::wayland::{Output, State, Wayland};
 /// How long the compositor gets to deliver all frames.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Something that captures outputs. Only wlr-screencopy exists today;
-/// ext-image-copy-capture would be a second implementation.
+/// Something that captures outputs: wlr-screencopy, or `extcopy` where the
+/// compositor doesn't have it.
 pub trait Capturer {
     fn capture(&mut self, outputs: &[Output], cursor: bool) -> Result<Vec<Frame>>;
 }
@@ -48,11 +48,14 @@ pub struct Pending {
 
 impl Capturer for Wayland {
     fn capture(&mut self, outputs: &[Output], cursor: bool) -> Result<Vec<Frame>> {
+        if self.state.screencopy.is_none() && self.state.extcopy.is_some() {
+            return self.capture_outputs_ext(outputs, cursor);
+        }
         let manager = self
             .state
             .screencopy
             .clone()
-            .context("compositor does not support wlr-screencopy")
+            .context("compositor supports neither wlr-screencopy nor ext-image-copy-capture")
             .hint("run `valw doctor` to see what the compositor supports")?;
         let qh = self.queue.handle();
 
