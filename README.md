@@ -101,6 +101,12 @@ it is off.
   program can set gamma: with Noctalia's night light on, the card says
   `GAMMA BUSY — NIGHT LIGHT ON?`. Clips should keep normal brightness (gsr
   captures before the gamma ramp is applied).
+- **Media:** the `MEDIA` card shows the playing track (any MPRIS player) with
+  previous, play/pause, next and a clickable seek bar. Its cover is a mosaic
+  of grey squares that light up under the pointer. Players are only asked
+  while the panel is open. Covers on the web are fetched with `curl`. The
+  mosaic comes from [Unit-3](https://github.com/samyns/Unit-3) (MIT,
+  `assets/licenses/UNIT3-LICENSE.md`).
 - **Noctalia:** with `programs.valw.noctalia.enable`, the plugin adds a
   `gamebar` bar widget (green while replay runs, red while recording; left
   click toggles the panel, right click saves) and a `replay` tile. Setup:

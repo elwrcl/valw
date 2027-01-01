@@ -37,11 +37,13 @@
         postInstall = ''
           wrapProgram $out/bin/valw --suffix PATH : ${
             lib.makeBinPath [
+              pkgs.curl
               pkgs.satty
               pkgs.pipewire
             ]
           }
           install -Dm644 assets/fonts/LICENSE-DejaVu $out/share/licenses/valw/LICENSE-DejaVu
+          install -Dm644 assets/licenses/UNIT3-LICENSE.md $out/share/licenses/valw/UNIT3-LICENSE.md
           mkdir -p $out/share/valw
           cp -r noctalia-plugin $out/share/valw/noctalia-plugin
           rm -r $out/share/valw/noctalia-plugin/tests
