@@ -272,10 +272,10 @@ impl Dissolve {
         }
     }
 
-    /// Uploads the mosaic's colours (32x32 RGBA).
+    /// Uploads the mosaic's colours (64x32 RGBA: at rest, then lit).
     pub fn set_cover(&mut self, rgba: &[u8]) {
         let side = crate::gamebar::media::cover::SIDE as i32;
-        if rgba.len() != (side * side * 4) as usize || self.current().is_err() {
+        if rgba.len() != (2 * side * side * 4) as usize || self.current().is_err() {
             return;
         }
         unsafe {
@@ -285,7 +285,7 @@ impl Dissolve {
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA8 as i32,
-                side,
+                2 * side,
                 side,
                 0,
                 glow::RGBA,

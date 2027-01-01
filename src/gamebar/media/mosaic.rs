@@ -12,7 +12,7 @@ const STEPS: u32 = 12;
 /// How far the pointer's light reaches, in squares.
 const BRUSH: i32 = 2;
 /// Light lost per second.
-const FADE: f32 = 0.875;
+const FADE: f32 = 0.8;
 
 pub struct Mosaic {
     cover: Cover,
@@ -129,16 +129,20 @@ impl Mosaic {
         }
     }
 
-    /// The squares' colours, 32x32 RGBA.
+    /// 64x32 RGBA: on the left the squares at rest, on the right their
+    /// colours with how lit they are as alpha. Apart, because the light also
+    /// fills the gaps between the squares.
     pub fn texture(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(CELLS * 4);
-        for i in 0..CELLS {
-            let grey = f32::from(self.cover.grey[i]);
-            for c in self.cover.colour[i] {
-                let c = f32::from(c);
-                out.push((grey + (c - grey) * self.heat[i]).round() as u8);
+        let mut out = Vec::with_capacity(CELLS * 8);
+        for row in 0..SIDE {
+            let cells = row * SIDE..(row + 1) * SIDE;
+            for g in &self.cover.grey[cells.clone()] {
+                out.extend([*g, *g, *g, 255]);
             }
-            out.push(255);
+            for i in cells {
+                let [r, g, b] = self.cover.colour[i];
+                out.extend([r, g, b, (self.heat[i] * 255.0).round() as u8]);
+            }
         }
         out
     }
@@ -170,14 +174,16 @@ mod tests {
         let t = t + ms(60_000);
         m.hover((0.5, 0.5), t);
         m.tick(t);
-        let centre = (16 * SIDE + 16) * 4;
-        assert_eq!(m.texture()[centre..centre + 4], [190, 10, 10, 255]);
-        assert_eq!(m.texture()[..4], [100, 100, 100, 255], "far away");
+        // Square (16, 16), in the right half.
+        let centre = (16 * 2 * SIDE + SIDE + 16) * 4;
+        assert_eq!(m.texture()[centre..centre + 4], [200, 0, 0, 230]);
+        assert_eq!(m.texture()[..4], [100, 100, 100, 255], "grey stays");
+        assert_eq!(m.texture()[SIDE * 4 + 3], 0, "far away");
         m.tick(t + ms(500));
-        let fading = m.texture()[centre];
-        assert!(fading > 100 && fading < 190);
-        m.tick(t + ms(1200));
-        assert_eq!(m.texture()[centre], 100);
+        let fading = m.texture()[centre + 3];
+        assert!(fading > 0 && fading < 230);
+        m.tick(t + ms(3000));
+        assert_eq!(m.texture()[centre + 3], 0);
         assert!(!m.animating());
         // Corners don't reach outside.
         m.hover((0.0, 0.0), t);
