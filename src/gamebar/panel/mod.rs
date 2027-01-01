@@ -28,9 +28,12 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-use self::gl::{Dissolve, Gles};
-use self::layout::{Action, Board, CaptureCard, ClipsCard, DisplayCard, HEADER, Hit, Module};
+use self::gl::{Dissolve, Gles, Spot};
+use self::layout::{
+    Action, Board, CaptureCard, ClipsCard, DisplayCard, HEADER, Hit, MediaCard, Module, Rect,
+};
 use crate::error::HintExt;
+use crate::gamebar::media;
 use crate::gamebar::proto::StatusJson;
 use crate::gamebar::state::CardPos;
 use crate::theme::{Accents, Palette};
@@ -203,7 +206,50 @@ impl Ui {
     /// Something to draw at `now`: a new pixmap, or another frame than the
     /// last one (so the sharp end of the dissolve is drawn too).
     pub fn needs_draw(&self, now: Instant) -> bool {
-        self.dirty || self.drawn != Some(self.anim.frame(now))
+        self.dirty
+            || self.drawn != Some(self.anim.frame(now))
+            || self.media().is_some_and(|(_, m)| m.mosaic.animating())
+    }
+
+    /// The MEDIA card and its spot, while it is shown.
+    fn media(&self) -> Option<(Rect, &MediaCard)> {
+        self.board
+            .cards
+            .iter()
+            .zip(&self.modules)
+            .filter(|(card, _)| card.shown)
+            .find_map(|(card, m)| Some((card.rect, m.media()?)))
+    }
+
+    fn media_mut(&mut self) -> Option<&mut MediaCard> {
+        self.modules.iter_mut().find_map(|m| m.media_mut())
+    }
+
+    pub fn set_media(&mut self, event: media::Event, now: Instant) {
+        if let Some(card) = self.media_mut()
+            && card.update(event, now)
+        {
+            self.dirty = true;
+        }
+    }
+
+    /// Moves the mosaic on to `now`: its new colours if they may have
+    /// changed, and where it is in a buffer of `scale`.
+    pub fn mosaic(&mut self, now: Instant, scale: f32) -> Option<(Option<Vec<u8>>, Spot)> {
+        let (card, _) = self.media()?;
+        let m = &mut self.media_mut()?.mosaic;
+        let colours = m.animating().then(|| {
+            m.tick(now);
+            m.texture()
+        });
+        let c = layout::media_parts().cover;
+        let px = |v: f32| (v * scale).round();
+        let spot = Spot {
+            rect: [px(card.x + c.x), px(card.y + c.y), px(c.w), px(c.h)],
+            cells: m.cells() as f32,
+            gap: scale.round().max(1.0),
+        };
+        Some((colours, spot))
     }
 
     pub fn mark_drawn(&mut self, frame: (f32, f32, f32)) {
@@ -294,19 +340,24 @@ impl Ui {
                         self.pending.push(open);
                         self.close(now);
                     }
-                    Some(engine @ Action::Engine(_)) => self.pending.push(engine),
+                    Some(other) => self.pending.push(other),
                     None => {}
                 }
             }
         }
     }
 
-    pub fn motion(&mut self, p: (f32, f32)) {
+    pub fn motion(&mut self, p: (f32, f32), now: Instant) {
         if let Some((i, last)) = self.drag {
             self.board.drag(i, (p.0 - last.0, p.1 - last.1));
             self.drag = Some((i, p));
             self.changed.insert(i);
             self.dirty = true;
+        } else if !self.closing()
+            && let Hit::Card(i, at) = self.board.hit(p)
+            && let Some(card) = self.modules.get_mut(i).and_then(|m| m.media_mut())
+        {
+            card.hover(at, now);
         }
     }
 
@@ -407,6 +458,8 @@ impl Panel {
             Box::new(CaptureCard),
             Box::new(ClipsCard::open(clip_root)),
             Box::new(DisplayCard),
+            // Last, so on top: the shader draws its mosaic over every card.
+            Box::new(MediaCard::new(accents.text, Instant::now())),
         ];
         let size = (output.geom.width as f32, output.geom.height as f32);
         let ui = Ui::new(
@@ -484,6 +537,12 @@ impl Panel {
 
     pub fn set_status(&mut self, status: StatusJson) {
         self.ui.set_status(status);
+        self.kick();
+    }
+
+    /// News from the media players.
+    pub fn set_media(&mut self, event: media::Event) {
+        self.ui.set_media(event, Instant::now());
         self.kick();
     }
 
@@ -598,11 +657,16 @@ impl Panel {
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         self.frame_pending = true;
         let block = buffer_block(block, self.scale as f32);
-        if let Some(gl) = &self.gl
-            && let Err(e) = gl.draw(block, dim, grid)
-        {
-            tracing::warn!("gamebar panel: {e:#}");
-            self.gone = true;
+        let mosaic = self.ui.mosaic(now, self.scale as f32);
+        if let Some(gl) = &mut self.gl {
+            let (colours, spot) = mosaic.unzip();
+            if let Some(colours) = colours.flatten() {
+                gl.set_cover(&colours);
+            }
+            if let Err(e) = gl.draw(block, dim, grid, spot) {
+                tracing::warn!("gamebar panel: {e:#}");
+                self.gone = true;
+            }
         }
         self.ui.mark_drawn(frame);
     }
@@ -629,7 +693,7 @@ impl Panel {
                     }
                 }
                 PointerEventKind::Leave { .. } => self.ui.release(),
-                PointerEventKind::Motion { .. } => self.ui.motion(p),
+                PointerEventKind::Motion { .. } => self.ui.motion(p, Instant::now()),
                 PointerEventKind::Press {
                     button: BTN_LEFT, ..
                 } => self.ui.press(p, Instant::now()),
@@ -709,6 +773,39 @@ mod tests {
 
     fn centre(r: layout::Rect) -> (f32, f32) {
         (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn hover_animates_only_while_shown() {
+        let now = Instant::now();
+        let mut u = ui(now);
+        u.modules.push(Box::new(MediaCard::new([1.0; 3], now)));
+        u.relayout((1366.0, 768.0), &BTreeMap::new());
+        let late = now + Duration::from_secs(1);
+        let settle = |u: &mut Ui, at: Instant| {
+            let colours = u.mosaic(at, 1.0).and_then(|(c, _)| c);
+            u.dirty = false;
+            u.mark_drawn(u.anim.frame(at));
+            colours
+        };
+        assert!(settle(&mut u, late).is_some(), "the first upload");
+        assert!(!u.needs_draw(late));
+
+        let cover = layout::media_parts().cover;
+        let card = u.board.cards[2].rect;
+        let spot = u.mosaic(late, 1.0).unwrap().1;
+        assert_eq!(spot.rect, [card.x + 10.0, card.y + 32.0, 128.0, 128.0]);
+        let p = (card.x + cover.x + 64.0, card.y + cover.y + 64.0);
+        u.motion(p, late);
+        assert!(u.needs_draw(late) && !u.dirty, "only the mosaic");
+        u.board.toggle(2);
+        assert!(!u.needs_draw(late), "hidden: nothing to animate");
+        assert!(u.mosaic(late, 1.0).is_none());
+        u.board.toggle(2);
+        assert!(u.needs_draw(late));
+        let end = late + Duration::from_secs(2);
+        settle(&mut u, end);
+        assert!(!u.needs_draw(end), "faded");
     }
 
     #[test]
@@ -844,11 +941,11 @@ mod tests {
         u.dirty = false;
         let start = at(&u.board.cards[0], (40.0, 5.0));
         u.press(start, t0);
-        u.motion((start.0 + 30.0, start.1 + 20.0));
-        u.motion((start.0 + 50.0, start.1 + 40.0));
+        u.motion((start.0 + 30.0, start.1 + 20.0), Instant::now());
+        u.motion((start.0 + 50.0, start.1 + 40.0), Instant::now());
         u.release();
         // Moving after release doesn't drag.
-        u.motion((900.0, 600.0));
+        u.motion((900.0, 600.0), Instant::now());
         assert!(u.dirty);
         let r = u.board.cards[0].rect;
         assert_eq!((r.x, r.y), (24.0 + 50.0, 64.0 + 40.0));
@@ -871,7 +968,7 @@ mod tests {
         let mut u = ui(t0);
         let start = at(&u.board.cards[0], (40.0, 5.0));
         u.press(start, t0);
-        u.motion((start.0 + 10.0, start.1 + 10.0));
+        u.motion((start.0 + 10.0, start.1 + 10.0), Instant::now());
         u.release();
         let mut saved = BTreeMap::new();
         let spot = CardPos {

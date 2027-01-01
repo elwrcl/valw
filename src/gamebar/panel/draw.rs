@@ -7,9 +7,11 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use super::layout::{
     Board, CLIP_ROW, CLIPS_SIZE, GRID, HEADER, Module, PAD, Rect, capture_parts, display_parts,
+    media_parts,
 };
 use crate::editor::text;
 use crate::gamebar::clips::Clip;
+use crate::gamebar::media;
 use crate::gamebar::proto::StatusJson;
 use crate::theme::{Accents, Palette};
 
@@ -102,6 +104,27 @@ impl Cx<'_> {
     pub fn dot(&mut self, centre: (f32, f32), radius: f32, c: [f32; 3], a: f32) {
         let k = self.scale;
         if let Some(path) = PathBuilder::from_circle(centre.0 * k, centre.1 * k, radius * k) {
+            self.pixmap.fill_path(
+                &path,
+                &paint(c, a, true),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    /// A solid triangle in the middle of `r`, pointing left or right.
+    fn arrow(&mut self, r: Rect, right: bool, c: [f32; 3], a: f32) {
+        let k = self.scale;
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let d = if right { 4.0 } else { -4.0 };
+        let mut path = PathBuilder::new();
+        path.move_to((x + d) * k, y * k);
+        path.line_to((x - d) * k, (y - 5.0) * k);
+        path.line_to((x - d) * k, (y + 5.0) * k);
+        path.close();
+        if let Some(path) = path.finish() {
             self.pixmap.fill_path(
                 &path,
                 &paint(c, a, true),
@@ -492,6 +515,66 @@ pub fn display(cx: &mut Cx, rect: Rect, status: &StatusJson) {
 /// Shown when another client (night light) holds the gamma.
 pub const GAMMA_BUSY: &str = "GAMMA BUSY — NIGHT LIGHT ON?";
 
+/// The MEDIA card's body; the shader puts the mosaic over the cover spot.
+pub fn media(cx: &mut Cx, rect: Rect, v: &media::View) {
+    let p = media_parts();
+    let at = |r: Rect| Rect {
+        x: rect.x + r.x,
+        y: rect.y + r.y,
+        ..r
+    };
+    let Accents { replay, text, .. } = cx.accents;
+    // Shows through between the squares.
+    cx.fill(at(p.cover), [0.0; 3], 0.45);
+
+    let title = match (v.player, v.title.as_str()) {
+        (false, _) => "NO SIGNAL",
+        (true, "") => "UNKNOWN TRACK",
+        (true, title) => title,
+    };
+    let a = if v.player { 1.0 } else { DIM };
+    let title = cx.fit(title, LABEL, p.title.w);
+    cx.text(&title, at(p.title), Align::Left, 0.0, text, a);
+    let artist = cx.fit(&v.artist, LABEL, p.artist.w);
+    cx.text(&artist, at(p.artist), Align::Left, 0.0, text, DIM);
+
+    for (r, enabled, right) in [(p.prev, v.can_prev, false), (p.next, v.can_next, true)] {
+        let a = if enabled { 1.0 } else { OFF };
+        cx.border(at(r), text, 0.3 * a);
+        cx.arrow(at(r), right, text, a);
+    }
+    let a = if v.can_toggle { 1.0 } else { OFF };
+    let toggle = at(p.toggle);
+    cx.border(toggle, if v.playing { replay } else { text }, 0.5 * a);
+    let label = if v.playing { "PAUSE" } else { "PLAY" };
+    let colour = if v.playing { replay } else { text };
+    cx.text(label, toggle, Align::Centre, 0.0, colour, a);
+
+    const NO_TIME: &str = "--:--";
+    let time = |secs: Option<u64>| secs.map_or(NO_TIME.to_string(), elapsed);
+    let now = time(v.player.then_some(v.position));
+    cx.text(&now, at(p.elapsed), Align::Left, 0.0, text, DIM);
+    cx.text(&time(v.length), at(p.length), Align::Right, 0.0, text, DIM);
+    let bar = at(p.seek);
+    let line = Rect {
+        y: bar.y + bar.h / 2.0 - 1.0,
+        h: 2.0,
+        ..bar
+    };
+    cx.fill(line, text, 0.16);
+    if let Some(length) = v.length {
+        let w = (bar.w * (v.position as f32 / length as f32).min(1.0)).round();
+        cx.fill(Rect { w, ..line }, text, 0.8);
+        let head = Rect {
+            x: line.x + w - 1.0,
+            y: line.y - 3.0,
+            w: 2.0,
+            h: 8.0,
+        };
+        cx.fill(head, text, 1.0);
+    }
+}
+
 /// The RECENT CLIPS card's body: `Game  HH:MM` rows.
 pub fn clips(cx: &mut Cx, rect: Rect, clips: &[Clip]) {
     let text = cx.accents.text;
@@ -526,7 +609,9 @@ mod tests {
 
     use super::*;
     use crate::gamebar::panel::layout::tests::status;
-    use crate::gamebar::panel::layout::{CaptureCard, ClipsCard, DisplayCard};
+    use crate::gamebar::panel::layout::{
+        CaptureCard, ClipsCard, DisplayCard, MediaCard, tests::track,
+    };
 
     fn render(status: &StatusJson, size: (u32, u32), scale: f32) -> (Board, Pixmap) {
         let clips = ClipsCard::new(Vec::new());
@@ -691,7 +776,10 @@ mod tests {
             clip("Hades II", 7200),
             clip("A very long game title that will not fit the row", 9000),
         ]);
-        let modules: [&dyn Module; 3] = [&CaptureCard, &clips, &DisplayCard];
+        let t = std::time::Instant::now();
+        let mut media = MediaCard::new([0.9, 0.85, 0.7], t);
+        media.update(media::Event::View(track()), t);
+        let modules: [&dyn Module; 4] = [&CaptureCard, &clips, &DisplayCard, &media];
         let board = Board::new("HDMI-A-1", (1366.0, 768.0), &BTreeMap::new(), &modules);
         let palette = crate::theme::current();
         let accents = crate::theme::accents();
@@ -719,6 +807,48 @@ mod tests {
     }
 
     use std::time::SystemTime;
+
+    #[test]
+    fn media_card_draws() {
+        let now = std::time::Instant::now();
+        let draw = |view: Option<media::View>| {
+            let mut card = MediaCard::new([1.0; 3], now);
+            if let Some(view) = view {
+                card.update(media::Event::View(view), now);
+            }
+            let modules: [&dyn Module; 1] = [&card];
+            let board = Board::new("HDMI-A-1", (1366.0, 768.0), &BTreeMap::new(), &modules);
+            let p = panel(
+                &board,
+                &modules,
+                &status(),
+                (1366, 768),
+                1.0,
+                Palette::DEFAULT,
+                Accents::DEFAULT,
+            );
+            (board.cards[0].rect, p)
+        };
+        let (card, none) = draw(None);
+        let (_, playing) = draw(Some(track()));
+        let parts = media_parts();
+        let at = |r: Rect| Rect {
+            x: card.x + r.x,
+            y: card.y + r.y,
+            ..r
+        };
+        let lit = |p: &Pixmap| count(p, at(parts.toggle), Accents::DEFAULT.replay);
+        assert!(lit(&playing) > lit(&none), "PAUSE is lit");
+        for r in [parts.title, parts.artist, parts.seek, parts.length] {
+            assert!(diff(&none, &playing, at(r)) > 0, "{r:?}");
+        }
+        // Position past the length (players do that) and long names.
+        draw(Some(media::View {
+            position: 9999,
+            title: "ö".repeat(300),
+            ..track()
+        }));
+    }
 
     fn render_display(status: &StatusJson) -> (Board, Pixmap) {
         let clips = ClipsCard::new(Vec::new());

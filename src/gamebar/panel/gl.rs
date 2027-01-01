@@ -67,12 +67,27 @@ struct Uniforms {
     block: glow::UniformLocation,
     dim: glow::UniformLocation,
     grid: glow::UniformLocation,
+    spot: glow::UniformLocation,
+    cells: glow::UniformLocation,
+    gap: glow::UniformLocation,
+}
+
+/// The mosaic cover in a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spot {
+    /// x, y, w, h in buffer px.
+    pub rect: [f32; 4],
+    /// Squares along a side.
+    pub cells: f32,
+    /// Between squares, in buffer px.
+    pub gap: f32,
 }
 
 pub struct Dissolve {
     gl: glow::Context,
     u: Uniforms,
     texture: glow::Texture,
+    cover: glow::Texture,
     size: (u32, u32),
     context: egl::Context,
     surface: egl::Surface,
@@ -124,11 +139,12 @@ impl Dissolve {
                     .map_or(std::ptr::null(), |f| f as *const _)
             })
         };
-        let (u, texture) = unsafe { setup(&gl, size)? };
+        let (u, [texture, cover]) = unsafe { setup(&gl, size)? };
         Ok(Dissolve {
             gl,
             u,
             texture,
+            cover,
             size,
             context,
             surface: egl_surface,
@@ -180,9 +196,37 @@ impl Dissolve {
         }
     }
 
+    /// Uploads the mosaic's colours (32x32 RGBA).
+    pub fn set_cover(&mut self, rgba: &[u8]) {
+        let side = crate::gamebar::media::cover::SIDE as i32;
+        if rgba.len() != (side * side * 4) as usize || self.current().is_err() {
+            return;
+        }
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE1);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.cover));
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                side,
+                side,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba)),
+            );
+        }
+    }
+
     /// Draws one frame and swaps (which commits the surface). `block` is
-    /// in buffer px.
-    pub fn draw(&self, block: f32, dim: f32, grid: f32) -> Result<()> {
+    /// in buffer px; `spot` is where the mosaic goes, if it is shown.
+    pub fn draw(&self, block: f32, dim: f32, grid: f32, spot: Option<Spot>) -> Result<()> {
+        let spot = spot.unwrap_or(Spot {
+            rect: [0.0; 4],
+            cells: 32.0,
+            gap: 1.0,
+        });
         self.current()?;
         unsafe {
             let gl = &self.gl;
@@ -190,6 +234,9 @@ impl Dissolve {
             gl.uniform_1_f32(Some(&self.u.block), block.max(1.0));
             gl.uniform_1_f32(Some(&self.u.dim), dim);
             gl.uniform_1_f32(Some(&self.u.grid), grid);
+            gl.uniform_4_f32_slice(Some(&self.u.spot), &spot.rect);
+            gl.uniform_1_f32(Some(&self.u.cells), spot.cells);
+            gl.uniform_1_f32(Some(&self.u.gap), spot.gap);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
         self.gles
@@ -208,8 +255,9 @@ impl Drop for Dissolve {
     }
 }
 
-/// Compiles the program and returns its uniforms and the panel texture.
-unsafe fn setup(gl: &glow::Context, size: (u32, u32)) -> Result<(Uniforms, glow::Texture)> {
+/// Compiles the program and returns its uniforms and the panel and cover
+/// textures.
+unsafe fn setup(gl: &glow::Context, size: (u32, u32)) -> Result<(Uniforms, [glow::Texture; 2])> {
     unsafe {
         let program = gl.create_program().map_err(|e| anyhow!(e))?;
         for (kind, source) in [
@@ -232,24 +280,28 @@ unsafe fn setup(gl: &glow::Context, size: (u32, u32)) -> Result<(Uniforms, glow:
         let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
         gl.bind_vertex_array(Some(vao));
 
-        let texture = gl.create_texture().map_err(|e| anyhow!(e))?;
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-        for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::NEAREST as i32);
-        }
-        // An empty 1x1 panel until the first upload.
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::RGBA8 as i32,
-            1,
-            1,
-            0,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 0])),
-        );
+        // Each on its own unit; an empty 1x1 image until the first upload.
+        let texture = |unit: u32| -> Result<glow::Texture> {
+            let texture = gl.create_texture().map_err(|e| anyhow!(e))?;
+            gl.active_texture(unit);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::NEAREST as i32);
+            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                1,
+                1,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 0])),
+            );
+            Ok(texture)
+        };
+        let textures = [texture(glow::TEXTURE0)?, texture(glow::TEXTURE1)?];
         gl.viewport(0, 0, size.0 as i32, size.1 as i32);
 
         let uniform = |name: &str| {
@@ -257,13 +309,17 @@ unsafe fn setup(gl: &glow::Context, size: (u32, u32)) -> Result<(Uniforms, glow:
                 .with_context(|| format!("no uniform {name}"))
         };
         gl.uniform_1_i32(Some(&uniform("panel")?), 0);
+        gl.uniform_1_i32(Some(&uniform("cover")?), 1);
         let u = Uniforms {
             res: uniform("res")?,
             block: uniform("block")?,
             dim: uniform("dim")?,
             grid: uniform("grid")?,
+            spot: uniform("spot")?,
+            cells: uniform("cells")?,
+            gap: uniform("gap")?,
         };
-        Ok((u, texture))
+        Ok((u, textures))
     }
 }
 
@@ -275,7 +331,9 @@ mod tests {
     /// shader must declare and use all of them.
     #[test]
     fn shader_declares_and_uses_the_uniforms() {
-        for u in ["panel", "res", "block", "dim", "grid"] {
+        for u in [
+            "panel", "res", "block", "dim", "grid", "cover", "spot", "cells", "gap",
+        ] {
             assert!(
                 FRAGMENT
                     .lines()

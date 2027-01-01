@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::draw::Cx;
 use crate::gamebar::clips::{self, Clip};
+use crate::gamebar::media::{self, cover::Cover, mosaic::Mosaic};
 use crate::gamebar::proto::{GammaAction, Request, StatusJson};
 use crate::gamebar::state::{CardPos, REPLAY_SECONDS};
 pub use crate::picker::layout::Rect;
@@ -31,6 +33,7 @@ const CLIPS_SHOWN: usize = 5;
 pub enum Action {
     Engine(Request),
     OpenPath(PathBuf),
+    Media(media::Command),
 }
 
 /// One card of the panel.
@@ -44,6 +47,13 @@ pub trait Module {
     /// Default spot in the left column (else down the right).
     fn left(&self) -> bool {
         false
+    }
+    /// The MEDIA card, which gets its own updates and animates.
+    fn media(&self) -> Option<&MediaCard> {
+        None
+    }
+    fn media_mut(&mut self) -> Option<&mut MediaCard> {
+        None
     }
 }
 
@@ -495,6 +505,193 @@ impl Module for DisplayCard {
     }
 }
 
+/// The mosaic's side: 4 px per square.
+pub const COVER: f32 = 128.0;
+pub const MEDIA_SIZE: (f32, f32) = (320.0, HEADER + PAD + COVER + ROW + GRID + 2.0);
+
+/// The MEDIA card's controls, relative to the card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaParts {
+    pub cover: Rect,
+    pub title: Rect,
+    pub artist: Rect,
+    pub prev: Rect,
+    pub toggle: Rect,
+    pub next: Rect,
+    pub elapsed: Rect,
+    /// The seek bar's clickable area, taller than the line in it.
+    pub seek: Rect,
+    pub length: Rect,
+}
+
+pub fn media_parts() -> MediaParts {
+    let w = MEDIA_SIZE.0;
+    let cover = Rect {
+        x: PAD,
+        y: HEADER + PAD,
+        w: COVER,
+        h: COVER,
+    };
+    let x = cover.x + cover.w + 12.0;
+    let title = Rect {
+        x,
+        y: cover.y,
+        w: w - PAD - x,
+        h: ROW,
+    };
+    let artist = Rect {
+        y: title.y + 20.0,
+        ..title
+    };
+    let button = |x: f32, w: f32| Rect {
+        x,
+        y: cover.y + cover.h - ROW,
+        w,
+        h: ROW,
+    };
+    let toggle_w = title.w - 2.0 * (ROW + 8.0);
+    let times = Rect {
+        x: PAD,
+        y: cover.y + cover.h + 2.0,
+        w: 46.0,
+        h: ROW,
+    };
+    MediaParts {
+        cover,
+        title,
+        artist,
+        prev: button(x, ROW),
+        toggle: button(x + ROW + 8.0, toggle_w),
+        next: button(w - PAD - ROW, ROW),
+        elapsed: times,
+        seek: Rect {
+            x: PAD + 54.0,
+            w: w - 2.0 * (PAD + 54.0),
+            ..times
+        },
+        length: Rect {
+            x: w - PAD - times.w,
+            ..times
+        },
+    }
+}
+
+/// The playing track, its mosaic cover and its controls.
+pub struct MediaCard {
+    pub view: media::View,
+    pub mosaic: Mosaic,
+    /// What a cover-less track's squares light up in.
+    tint: [f32; 3],
+    /// A cover has been shown since the panel opened: the next one fades in
+    /// through the blocks, the first just appears.
+    covered: bool,
+}
+
+impl MediaCard {
+    pub fn new(tint: [f32; 3], now: Instant) -> MediaCard {
+        MediaCard {
+            view: media::View::default(),
+            mosaic: Mosaic::new(Cover::pattern("", tint), now),
+            tint,
+            covered: false,
+        }
+    }
+
+    fn cover(&mut self, cover: Cover, now: Instant) {
+        if self.covered {
+            self.mosaic.set(cover, now);
+        } else {
+            self.mosaic.show(cover);
+            self.covered = true;
+        }
+    }
+
+    /// Takes an update; true if the card itself must be drawn again (not
+    /// just the mosaic).
+    pub fn update(&mut self, event: media::Event, now: Instant) -> bool {
+        match event {
+            media::Event::View(view) => {
+                if view == self.view {
+                    return false;
+                }
+                let bare = view.art_url.is_empty();
+                let other = view.title != self.view.title || !self.view.art_url.is_empty();
+                self.view = view;
+                if bare && other {
+                    let pattern = Cover::pattern(&self.view.title, self.tint);
+                    self.cover(pattern, now);
+                }
+                true
+            }
+            // Loaded too late: the track has changed since.
+            media::Event::Cover { url, .. } if url != self.view.art_url => false,
+            media::Event::Cover { cover, .. } => {
+                let cover = match cover {
+                    Some(cover) => *cover,
+                    None => Cover::pattern(&self.view.title, self.tint),
+                };
+                self.cover(cover, now);
+                false
+            }
+        }
+    }
+
+    /// The pointer moved over the card.
+    pub fn hover(&mut self, at: (f32, f32), now: Instant) {
+        let c = media_parts().cover;
+        if c.contains(at) {
+            self.mosaic
+                .hover(((at.0 - c.x) / c.w, (at.1 - c.y) / c.h), now);
+        }
+    }
+}
+
+impl Module for MediaCard {
+    fn id(&self) -> &'static str {
+        "media"
+    }
+
+    fn title(&self) -> &'static str {
+        "MEDIA"
+    }
+
+    fn size(&self) -> (f32, f32) {
+        MEDIA_SIZE
+    }
+
+    fn draw(&self, cx: &mut Cx, rect: Rect, _status: &StatusJson) {
+        super::draw::media(cx, rect, &self.view);
+    }
+
+    fn click(&mut self, at: (f32, f32), _status: &StatusJson) -> Option<Action> {
+        let p = media_parts();
+        let v = &self.view;
+        let command = if p.toggle.contains(at) {
+            v.can_toggle.then_some(media::Command::Toggle)
+        } else if p.prev.contains(at) {
+            v.can_prev.then_some(media::Command::Previous)
+        } else if p.next.contains(at) {
+            v.can_next.then_some(media::Command::Next)
+        } else if p.seek.contains(at) {
+            let k = (at.0 - p.seek.x) / p.seek.w;
+            v.length
+                .filter(|_| v.can_seek)
+                .map(|l| media::Command::Seek((l as f32 * k) as u64))
+        } else {
+            None
+        };
+        command.map(Action::Media)
+    }
+
+    fn media(&self) -> Option<&MediaCard> {
+        Some(self)
+    }
+
+    fn media_mut(&mut self) -> Option<&mut MediaCard> {
+        Some(self)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -527,6 +724,110 @@ pub(crate) mod tests {
 
     fn centre(r: Rect) -> (f32, f32) {
         (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    pub(crate) fn track() -> media::View {
+        media::View {
+            player: true,
+            playing: true,
+            title: "Weight of the World".into(),
+            artist: "Keiichi Okabe".into(),
+            art_url: "a".into(),
+            position: 72,
+            length: Some(220),
+            can_toggle: true,
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+        }
+    }
+
+    fn media_card(view: media::View) -> MediaCard {
+        let now = Instant::now();
+        let mut card = MediaCard::new([1.0; 3], now);
+        assert!(card.update(media::Event::View(view), now));
+        card
+    }
+
+    #[test]
+    fn media_hits() {
+        use media::Command::*;
+        let p = media_parts();
+        for r in [
+            p.cover, p.title, p.artist, p.prev, p.toggle, p.next, p.seek, p.length,
+        ] {
+            assert!(inside(r, MEDIA_SIZE), "{r:?}");
+        }
+        let spots = [(p.prev, Previous), (p.toggle, Toggle), (p.next, Next)];
+        let mut on = media_card(track());
+        let mut off = media_card(media::View {
+            can_toggle: false,
+            can_next: false,
+            can_prev: false,
+            ..track()
+        });
+        for (r, command) in spots {
+            assert_eq!(on.click(centre(r), &status()), Some(Action::Media(command)));
+            assert_eq!(off.click(centre(r), &status()), None);
+        }
+        assert_eq!(on.click(centre(p.cover), &status()), None);
+        let mut none = MediaCard::new([1.0; 3], Instant::now());
+        assert_eq!(none.click(centre(p.toggle), &status()), None, "no player");
+    }
+
+    #[test]
+    fn seek_maps_to_seconds() {
+        let r = media_parts().seek;
+        let mut card = media_card(track());
+        let mut at = |x: f32| card.click((x, r.y + 5.0), &status());
+        let seek = |s| Some(Action::Media(media::Command::Seek(s)));
+        assert_eq!(at(r.x), seek(0));
+        assert_eq!(at(r.x + r.w / 2.0), seek(110));
+        assert_eq!(at(r.x + r.w - 0.01), seek(219));
+    }
+
+    #[test]
+    fn no_length_no_seek() {
+        let at = centre(media_parts().seek);
+        for view in [
+            media::View {
+                length: None,
+                ..track()
+            },
+            media::View {
+                can_seek: false,
+                ..track()
+            },
+        ] {
+            assert_eq!(media_card(view).click(at, &status()), None);
+        }
+    }
+
+    #[test]
+    fn stale_cover_ignored() {
+        let now = Instant::now();
+        let mut card = media_card(track());
+        let before = card.mosaic.texture();
+        let cover = |url: &str| media::Event::Cover {
+            url: url.into(),
+            cover: Some(Box::new(Cover {
+                grey: [7; media::cover::CELLS],
+                colour: [[7; 3]; media::cover::CELLS],
+            })),
+        };
+        card.update(cover("old"), now);
+        assert_eq!(card.mosaic.texture(), before);
+        card.update(cover("a"), now);
+        assert_eq!(card.mosaic.texture()[0], 7, "the first just appears");
+        // A track without a cover goes back to a pattern.
+        let bare = media::View {
+            art_url: String::new(),
+            title: "Other".into(),
+            ..track()
+        };
+        card.update(media::Event::View(bare), now);
+        card.mosaic.tick(now + std::time::Duration::from_secs(1));
+        assert_ne!(card.mosaic.texture()[0], 7);
     }
 
     fn board(size: (f32, f32), saved: &BTreeMap<String, CardPos>) -> Board {

@@ -28,6 +28,7 @@ use wayland_client::{Connection, DispatchError, EventQueue, QueueHandle};
 
 use super::engine::{Cmd, Deps, Driver, Status};
 use super::gamma;
+use super::media;
 use super::panel::{self, Panel, gl::Gles, layout::Action};
 use super::proto::{self, GammaAction, Reply, Request, StatusJson};
 use super::state;
@@ -101,6 +102,9 @@ struct Daemon {
     handle: LoopHandle<'static, Daemon>,
     /// The gamma boost; off at every start.
     gamma: gamma::Ctl,
+    /// Started with the first panel; idle while no panel is open.
+    media: Option<media::Watcher>,
+    media_tx: channel::Sender<media::Event>,
 }
 
 /// The daemon with its parts swapped for tests; stops on a message on `quit`.
@@ -149,8 +153,11 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
     };
     let status = driver.status().map_err(|e| anyhow!(e))?;
     let gamma = gamma::Ctl::new(status.settings.gamma_level);
+    let (media_tx, media_rx) = channel::channel::<media::Event>();
     let mut daemon = Daemon {
         gamma,
+        media: None,
+        media_tx,
         driver,
         status,
         panel_open: false,
@@ -169,6 +176,13 @@ pub fn run_daemon_with(opts: Opts, quit: Channel<()>) -> Result<()> {
                 d.adopt_gamma_level(status.settings.gamma_level);
                 d.status = status;
                 d.broadcast();
+            }
+        })
+        .map_err(|e| fail(&e))?;
+    handle
+        .insert_source(media_rx, |event, _, d| {
+            if let (ChannelEvent::Msg(event), Some(p)) = (event, d.panel()) {
+                p.set_media(event);
             }
         })
         .map_err(|e| fail(&e))?;
@@ -385,6 +399,15 @@ impl Daemon {
             &self.clip_root,
             gles,
         )?;
+        let tx = &self.media_tx;
+        self.media
+            .get_or_insert_with(|| {
+                let tx = tx.clone();
+                media::Watcher::new(move |event| {
+                    let _ = tx.send(event);
+                })
+            })
+            .open();
         tracing::info!("gamebar panel open on {}", output.geom.name);
         Ok(())
     }
@@ -394,6 +417,9 @@ impl Daemon {
             && wl.state.gamebar_panel.take().is_some()
         {
             let _ = wl.conn.flush();
+            if let Some(media) = &self.media {
+                media.close();
+            }
         }
     }
 
@@ -453,6 +479,11 @@ impl Daemon {
                     }
                 }
                 Action::OpenPath(dir) => panel::open_folder(&dir),
+                Action::Media(command) => {
+                    if let Some(media) = &self.media {
+                        media.run(command);
+                    }
+                }
             }
         }
         self.sync_open();
