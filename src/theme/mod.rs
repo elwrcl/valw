@@ -359,6 +359,47 @@ pub fn wallpaper(connector: &str) -> Option<PathBuf> {
         .filter(|p| p.exists())
 }
 
+/// The folder Noctalia takes wallpapers from, else `~/Pictures`.
+pub fn wallpaper_dir() -> PathBuf {
+    let home = crate::config::home();
+    noctalia(&["config-get", "wallpaper.directory"])
+        .and_then(|out| toml_string(&out))
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| match dir.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(dir),
+        })
+        .unwrap_or_else(|| home.join("Pictures"))
+}
+
+/// `config-get` prints a TOML value.
+fn toml_string(value: &str) -> Option<String> {
+    let doc: toml::Table = format!("v = {value}").parse().ok()?;
+    Some(doc.get("v")?.as_str()?.to_string())
+}
+
+/// Has Noctalia show `path` on `output`, or on all of them. Blocks.
+pub fn set_wallpaper(output: Option<&str>, path: &Path) -> Result<(), String> {
+    let out = Command::new("noctalia")
+        .args(["msg", "wallpaper-set"])
+        .args(output)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run noctalia: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let said = match said.trim() {
+        "" => String::from_utf8_lossy(&out.stdout),
+        _ => said,
+    };
+    let line = said.lines().find(|l| !l.trim().is_empty());
+    let line = line.unwrap_or("noctalia failed").trim();
+    Err(line.strip_prefix("error: ").unwrap_or(line).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +508,14 @@ mod tests {
         // Whatever the machine has, font() gives a usable font.
         use ab_glyph::Font;
         assert_ne!(font().glyph_id('A').0, 0);
+    }
+
+    #[test]
+    fn toml_string_reads_config_get() {
+        assert_eq!(toml_string("'/a b'").as_deref(), Some("/a b"));
+        assert_eq!(toml_string("\"/ü\"").as_deref(), Some("/ü"));
+        assert_eq!(toml_string("3"), None);
+        assert_eq!(toml_string("error: no such key"), None);
     }
 
     #[test]

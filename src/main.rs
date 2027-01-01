@@ -26,6 +26,7 @@ mod stitch;
 mod theme;
 mod thumbnail;
 mod toolbar;
+mod wallpaper;
 mod wayland;
 mod window;
 mod zoom;
@@ -114,6 +115,8 @@ enum Command {
         #[arg(long, value_name = "KEY=VALUE", num_args = 1..)]
         set: Vec<String>,
     },
+    /// Pick a wallpaper from Noctalia's folder; run it again to close it.
+    Wallpaper,
     /// The paint shader behind niri's overview (keep it running; see the README).
     Backdrop,
     /// Report what the compositor and system support.
@@ -305,6 +308,7 @@ fn run(cli: Cli) -> Result<()> {
         } => gamebar_command(action, state, watch, set),
         Command::Backdrop => backdrop::run(config::load(&config::default_path())?.theme.style),
         Command::PreviewHost => host::run(),
+        Command::Wallpaper => wallpaper::run(),
         Command::Screen { all, common } => capture(Mode::Screen { all }, common),
         Command::Region { common } => capture(Mode::Region, common),
         Command::Window { pick, common } => capture(Mode::Window { pick }, common),

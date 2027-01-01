@@ -57,6 +57,7 @@ binds {
 | `valw zoom` | Freeze the screen and zoom: wheel, drag, `f` flashlight, `c` capture the view, `0` reset, Esc |
 | `valw toolbar` | Pick a mode from a floating bar, with a timer and options; `--state`, `--set KEY=VALUE` and `--run [MODE]` drive it without the bar (the Noctalia plugin uses them) |
 | `valw edit FILE` | The markup editor (clicking a preview opens it) |
+| `valw wallpaper` | Pick a wallpaper from Noctalia's folder in a full-screen carousel; run it again to close. Arrows or wheel move, `Enter` sets it on all screens, `Shift+Enter` on this one |
 | `valw backdrop` | Keep running: the liquid-paint background behind niri's overview (below) |
 | `valw gamebar` | Keep running: the gamebar daemon (replay buffer, recording, overlay panel); see [gamebar](#gamebar). Clients: `toggle`, `record`, `save [SECONDS]`, `replay on\|off\|toggle`, `gamma on\|off\|toggle\|LEVEL`, `--state`, `--watch`, `--set KEY=VALUE` |
 | `valw doctor` | What the compositor and system support |
@@ -123,6 +124,14 @@ quality = "high"
 replay_storage = "ram"
 cursor = false
 ```
+
+## wallpaper
+
+`valw wallpaper` shows the images in Noctalia's `wallpaper.directory` (else
+`~/Pictures`; no subfolders) and has Noctalia set the chosen one, so its
+transition and theme update run as usual. Previews are made once and kept in
+`$XDG_CACHE_HOME/valw/wallpapers`; new images take a moment the first time.
+Bind it in niri with `repeat=false`.
 
 ## configuration
 

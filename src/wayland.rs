@@ -52,6 +52,7 @@ use crate::host::Host;
 use crate::picker::Picker;
 use crate::region::Overlay;
 use crate::toolbar::{Pill, Toolbar};
+use crate::wallpaper::Chooser;
 use crate::zoom::Zoom;
 
 /// An output as valw sees it.
@@ -105,6 +106,8 @@ pub struct State {
     pub backdrop: Option<Backdrop>,
     /// `valw window`'s picker, while it is open.
     pub picker: Option<Picker>,
+    /// `valw wallpaper`, while it is open.
+    pub chooser: Option<Chooser>,
     /// The gamebar overlay, in the gamebar daemon, while it is shown.
     pub gamebar_panel: Option<Panel>,
     /// The preview thumbnails, in the preview host process.
@@ -161,6 +164,7 @@ impl Wayland {
             pill: None,
             backdrop: None,
             picker: None,
+            chooser: None,
             gamebar_panel: None,
             preview: None,
             gamma_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -362,6 +366,9 @@ impl CompositorHandler for State {
         if let Some(panel) = &mut self.gamebar_panel {
             panel.frame_done(surface);
         }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.frame_done(surface);
+        }
         if let Some(preview) = &mut self.preview {
             preview.frame_done(surface, qh);
         }
@@ -437,6 +444,9 @@ impl LayerShellHandler for State {
         if let Some(panel) = &mut self.gamebar_panel {
             panel.closed(layer);
         }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.closed(layer);
+        }
         if let Some(preview) = &mut self.preview {
             preview.closed(layer);
         }
@@ -470,6 +480,9 @@ impl LayerShellHandler for State {
         }
         if let Some(panel) = &mut self.gamebar_panel {
             panel.configure(layer, configure.new_size);
+        }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.configure(layer, configure.new_size);
         }
         if let Some(preview) = &mut self.preview {
             preview.configure(layer, qh);
@@ -585,6 +598,9 @@ impl KeyboardHandler for State {
         if let Some(panel) = &mut self.gamebar_panel {
             panel.key(event.keysym);
         }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.key(event.keysym);
+        }
     }
 
     fn repeat_key(
@@ -634,6 +650,9 @@ impl KeyboardHandler for State {
         if let Some(panel) = &mut self.gamebar_panel {
             panel.modifiers(modifiers);
         }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.modifiers(modifiers);
+        }
     }
 }
 
@@ -662,6 +681,9 @@ impl PointerHandler for State {
         }
         if let Some(panel) = &mut self.gamebar_panel {
             panel.pointer(events, self.cursor_device.as_ref());
+        }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.pointer(events, self.cursor_device.as_ref());
         }
         if self.preview.is_some() {
             crate::host::pointer(self, events, qh);

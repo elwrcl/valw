@@ -16,7 +16,7 @@ use crate::gamebar::proto::StatusJson;
 use crate::theme::{Accents, Palette};
 
 /// Label size in logical px.
-const LABEL: f32 = 12.0;
+pub const LABEL: f32 = 12.0;
 /// Extra space between letters.
 const TRACK: f32 = 1.2;
 const CARD_ALPHA: f32 = 0.92;

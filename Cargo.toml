@@ -17,6 +17,8 @@ eframe = { version = "0.36.2", default-features = false, features = [
 ] }
 glow = "0.18.0"
 image = { version = "0.25.10", default-features = false, features = [
+    "bmp",
+    "gif",
     "jpeg",
     "png",
     "webp",

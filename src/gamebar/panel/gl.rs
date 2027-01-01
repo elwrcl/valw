@@ -12,7 +12,7 @@ use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 
 use crate::zoom::gl::{Egl, open};
 
-const VERTEX: &str = "#version 300 es
+pub const VERTEX: &str = "#version 300 es
 // One triangle that covers the screen.
 void main() {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -83,11 +83,8 @@ pub struct Spot {
     pub gap: f32,
 }
 
-pub struct Dissolve {
-    gl: glow::Context,
-    u: Uniforms,
-    texture: glow::Texture,
-    cover: glow::Texture,
+/// An OpenGL ES 3 context drawing into a Wayland surface.
+pub struct Window {
     size: (u32, u32),
     context: egl::Context,
     surface: egl::Surface,
@@ -96,9 +93,13 @@ pub struct Dissolve {
     gles: Rc<Gles>,
 }
 
-impl Dissolve {
-    /// A GL surface of `size` buffer px on `surface`.
-    pub fn new(gles: Rc<Gles>, surface: &WlSurface, size: (u32, u32)) -> Result<Dissolve> {
+impl Window {
+    /// `size` is in buffer px.
+    pub fn new(
+        gles: Rc<Gles>,
+        surface: &WlSurface,
+        size: (u32, u32),
+    ) -> Result<(Window, glow::Context)> {
         let Gles {
             egl,
             display,
@@ -123,13 +124,14 @@ impl Dissolve {
             )
         }
         .context("could not create the EGL window surface")?;
-        egl.make_current(
-            *display,
-            Some(egl_surface),
-            Some(egl_surface),
-            Some(context),
-        )
-        .context("eglMakeCurrent failed")?;
+        let window = Window {
+            size,
+            context,
+            surface: egl_surface,
+            window,
+            gles: gles.clone(),
+        };
+        window.current()?;
         // Paced by frame callbacks; swaps must not block.
         egl.swap_interval(*display, 0)
             .context("eglSwapInterval failed")?;
@@ -139,21 +141,14 @@ impl Dissolve {
                     .map_or(std::ptr::null(), |f| f as *const _)
             })
         };
-        let (u, [texture, cover]) = unsafe { setup(&gl, size)? };
-        Ok(Dissolve {
-            gl,
-            u,
-            texture,
-            cover,
-            size,
-            context,
-            surface: egl_surface,
-            window,
-            gles,
-        })
+        Ok((window, gl))
     }
 
-    fn current(&self) -> Result<()> {
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn current(&self) -> Result<()> {
         let g = &self.gles;
         g.egl
             .make_current(
@@ -167,10 +162,91 @@ impl Dissolve {
 
     /// The surface's buffer size changed.
     pub fn resize(&mut self, size: (u32, u32)) {
-        if size != self.size && self.current().is_ok() {
-            self.window.resize(size.0 as i32, size.1 as i32, 0, 0);
+        self.window.resize(size.0 as i32, size.1 as i32, 0, 0);
+        self.size = size;
+    }
+
+    /// Shows what was drawn (which commits the surface).
+    pub fn swap(&self) -> Result<()> {
+        self.gles
+            .egl
+            .swap_buffers(self.gles.display, self.surface)
+            .context("eglSwapBuffers failed")
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let g = &self.gles;
+        let _ = g.egl.make_current(g.display, None, None, None);
+        let _ = g.egl.destroy_surface(g.display, self.surface);
+        let _ = g.egl.destroy_context(g.display, self.context);
+    }
+}
+
+/// Compiles and links a program; `what` names it in errors.
+///
+/// # Safety
+/// `gl`'s context must be current.
+pub unsafe fn program(
+    gl: &glow::Context,
+    what: &str,
+    vertex: &str,
+    fragment: &str,
+) -> Result<glow::Program> {
+    unsafe {
+        let program = gl.create_program().map_err(|e| anyhow!(e))?;
+        for (kind, source) in [
+            (glow::VERTEX_SHADER, vertex),
+            (glow::FRAGMENT_SHADER, fragment),
+        ] {
+            let shader = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
+            gl.shader_source(shader, source);
+            gl.compile_shader(shader);
+            if !gl.get_shader_compile_status(shader) {
+                anyhow::bail!("{what} shader: {}", gl.get_shader_info_log(shader));
+            }
+            gl.attach_shader(program, shader);
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            anyhow::bail!("{what} program: {}", gl.get_program_info_log(program));
+        }
+        Ok(program)
+    }
+}
+
+pub struct Dissolve {
+    gl: glow::Context,
+    u: Uniforms,
+    texture: glow::Texture,
+    cover: glow::Texture,
+    window: Window,
+}
+
+impl Dissolve {
+    /// A GL surface of `size` buffer px on `surface`.
+    pub fn new(gles: Rc<Gles>, surface: &WlSurface, size: (u32, u32)) -> Result<Dissolve> {
+        let (window, gl) = Window::new(gles, surface, size)?;
+        let (u, [texture, cover]) = unsafe { setup(&gl, size)? };
+        Ok(Dissolve {
+            gl,
+            u,
+            texture,
+            cover,
+            window,
+        })
+    }
+
+    fn current(&self) -> Result<()> {
+        self.window.current()
+    }
+
+    /// The surface's buffer size changed.
+    pub fn resize(&mut self, size: (u32, u32)) {
+        if size != self.window.size() && self.current().is_ok() {
+            self.window.resize(size);
             unsafe { self.gl.viewport(0, 0, size.0 as i32, size.1 as i32) };
-            self.size = size;
         }
     }
 
@@ -230,7 +306,8 @@ impl Dissolve {
         self.current()?;
         unsafe {
             let gl = &self.gl;
-            gl.uniform_2_f32(Some(&self.u.res), self.size.0 as f32, self.size.1 as f32);
+            let size = self.window.size();
+            gl.uniform_2_f32(Some(&self.u.res), size.0 as f32, size.1 as f32);
             gl.uniform_1_f32(Some(&self.u.block), block.max(1.0));
             gl.uniform_1_f32(Some(&self.u.dim), dim);
             gl.uniform_1_f32(Some(&self.u.grid), grid);
@@ -239,19 +316,7 @@ impl Dissolve {
             gl.uniform_1_f32(Some(&self.u.gap), spot.gap);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
-        self.gles
-            .egl
-            .swap_buffers(self.gles.display, self.surface)
-            .context("eglSwapBuffers failed")
-    }
-}
-
-impl Drop for Dissolve {
-    fn drop(&mut self) {
-        let g = &self.gles;
-        let _ = g.egl.make_current(g.display, None, None, None);
-        let _ = g.egl.destroy_surface(g.display, self.surface);
-        let _ = g.egl.destroy_context(g.display, self.context);
+        self.window.swap()
     }
 }
 
@@ -259,23 +324,7 @@ impl Drop for Dissolve {
 /// textures.
 unsafe fn setup(gl: &glow::Context, size: (u32, u32)) -> Result<(Uniforms, [glow::Texture; 2])> {
     unsafe {
-        let program = gl.create_program().map_err(|e| anyhow!(e))?;
-        for (kind, source) in [
-            (glow::VERTEX_SHADER, VERTEX),
-            (glow::FRAGMENT_SHADER, FRAGMENT),
-        ] {
-            let shader = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
-            gl.shader_source(shader, source);
-            gl.compile_shader(shader);
-            if !gl.get_shader_compile_status(shader) {
-                anyhow::bail!("dissolve shader: {}", gl.get_shader_info_log(shader));
-            }
-            gl.attach_shader(program, shader);
-        }
-        gl.link_program(program);
-        if !gl.get_program_link_status(program) {
-            anyhow::bail!("dissolve program: {}", gl.get_program_info_log(program));
-        }
+        let program = program(gl, "dissolve", VERTEX, FRAGMENT)?;
         gl.use_program(Some(program));
         let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
         gl.bind_vertex_array(Some(vao));
